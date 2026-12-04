@@ -11,9 +11,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const ROOT_SELLS: Scenario = Scenario { root_sells: true, miners_sell: false, validators_sell: false, sell_fraction: 1.0 };
+pub const ROOT_SELLS: Scenario = Scenario { root_sells: true, miners_sell: false, validators_sell: false, sell_fraction: 1.0, keep_active: true };
 pub const ROOT_AND_MINERS_SELL: Scenario =
-    Scenario { root_sells: true, miners_sell: true, validators_sell: false, sell_fraction: 1.0 };
+    Scenario { root_sells: true, miners_sell: true, validators_sell: false, sell_fraction: 1.0, keep_active: true };
 
 /// The latest complete forecast per scenario, and the one being computed.
 #[derive(Default)]
@@ -342,9 +342,13 @@ pub fn once(cfg: &Config, block: Option<u64>) -> i32 {
     0
 }
 
-pub fn forecast_timing(cfg: &Config, blocks: u32) -> i32 {
+pub fn forecast_timing(cfg: &Config, blocks: u32, from: Option<u64>) -> i32 {
     let rpc = cfg.rpc();
-    let hash = match rpc.finalized_head() {
+    let head = match from {
+        Some(b) => rpc.block_hash(b).and_then(|h| h.ok_or_else(|| format!("block {b} unknown"))),
+        None => rpc.finalized_head(),
+    };
+    let hash = match head {
         Ok(h) => h,
         Err(e) => {
             log::error!("{e}");

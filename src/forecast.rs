@@ -167,6 +167,8 @@ pub struct Scenario {
     pub validators_sell: bool,
     /// Fraction of each accrual that is sold (0..1).
     pub sell_fraction: f64,
+    /// Neurons active at the start keep setting (the same) weights.
+    pub keep_active: bool,
 }
 
 impl Scenario {
@@ -253,7 +255,20 @@ pub fn forecast(
     let t0 = std::time::Instant::now();
     let mut chain = Chain::new(store);
     let mut res = ForecastResult { scenario: sc.label(), from_block: n, ..Default::default() };
-    let (start, mut slot) = chain.run(|| (pools(), sim::current_slot()))?;
+    let (start, mut slot, active) = chain.run(|| {
+        // Neurons that set weights in the last day keep doing so (with the same weights): their
+        // `LastUpdate` is refreshed every tempo, so the activity cutoff does not silence the
+        // epochs over a long horizon. Nobody else becomes active.
+        let now = n as u64;
+        let active: Vec<(subtensor_runtime_common::NetUidStorageIndex, Vec<bool>)> = if sc.keep_active {
+            st::LastUpdate::<Runtime>::iter()
+                .map(|(idx, v)| (idx, v.iter().map(|lu| now.saturating_sub(*lu) <= 7200).collect()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (pools(), sim::current_slot(), active)
+    })?;
     res.start = start;
     let max = horizons.iter().copied().max().unwrap_or(0);
     let mut parent = hash_n;
@@ -308,6 +323,21 @@ pub fn forecast(
             }
             Ok((header, sold, errs))
         })??;
+        if !active.is_empty() && i % 360 == 0 {
+            chain.run(|| {
+                for (idx, mask) in &active {
+                    st::LastUpdate::<Runtime>::mutate(*idx, |v| {
+                        for (j, m) in mask.iter().enumerate() {
+                            if *m {
+                                if let Some(x) = v.get_mut(j) {
+                                    *x = number as u64;
+                                }
+                            }
+                        }
+                    });
+                }
+            })?;
+        }
         chain.commit();
         parent = sim::header_hash(&header);
         res.swap_errors += errs;

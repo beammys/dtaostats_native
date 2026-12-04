@@ -90,6 +90,10 @@ pub struct Store {
     /// Page requests made: (prefix, start).
     pub read_pages: Vec<(Vec<u8>, Vec<u8>, u32)>,
     pub counters: Counters,
+    /// Keys the runtime read in this block (prefetched for the next one).
+    used: HashSet<Vec<u8>>,
+    /// Covered ranges (by low end) the runtime used.
+    used_lo: HashSet<Vec<u8>>,
     /// Storage-map prefixes already listed once.
     probed: HashSet<Vec<u8>>,
     /// Per large map: (sub-range listings, keys they found).
@@ -125,14 +129,22 @@ impl Store {
         self.rpc.as_ref().ok_or_else(|| "no node configured".to_string())
     }
 
-    fn known_absent(&self, k: &[u8]) -> bool {
+    fn known_absent(&mut self, k: &[u8]) -> bool {
         // k is absent if some covered range strictly contains it and it is not a known key.
+        let mut found: Option<Vec<u8>> = None;
         for (lo, hi) in self.covered.range::<[u8], _>((Bound::Unbounded, Bound::Excluded(k))).rev().take(64) {
             if lo.as_slice() < k && hi.contains(k) {
-                return !self.remote_keys.contains(k);
+                found = Some(lo.clone());
+                break;
             }
         }
-        false
+        match found {
+            Some(lo) => {
+                self.used_lo.insert(lo);
+                !self.remote_keys.contains(k)
+            }
+            None => false,
+        }
     }
 
     fn remember_value(&mut self, k: Vec<u8>, v: Option<Vec<u8>>) {
@@ -145,10 +157,13 @@ impl Store {
 
     /// Value at the remote block.
     fn remote_value(&mut self, k: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        if !self.used.contains(k) {
+            self.used.insert(k.to_vec());
+        }
         if let Some(v) = self.remote.get(k) {
             return Ok(v.clone());
         }
-        if self.unvalued.contains(k) {
+        if self.unvalued.contains(k) && !minimal() {
             // Fetch this key and the next known keys whose values we do not have: an iteration
             // over a map reads them in this order.
             let run: Vec<Vec<u8>> = self
@@ -177,7 +192,7 @@ impl Store {
         // First miss in a storage map: list the map. A small map (one page) is then answered
         // locally, its values fetched together on the next miss; a large one is remembered and
         // read key by key.
-        if k.len() > 32 && self.rpc.is_some() && !self.sealed {
+        if k.len() > 32 && self.rpc.is_some() && !self.sealed && !minimal() {
             let p = k[..32].to_vec();
             if self.probed.insert(p.clone()) {
                 self.fetch_page(&p, &p)?;
@@ -257,7 +272,8 @@ impl Store {
     }
 
     /// The upper end of a covered range in which keys after `k` are known (lo <= k < hi).
-    fn covering_after(&self, k: &[u8]) -> Option<Hi> {
+    fn covering_after(&mut self, k: &[u8]) -> Option<Hi> {
+        let mut found = None;
         for (lo, hi) in self.covered.range::<[u8], _>((Bound::Unbounded, Bound::Included(k))).rev().take(64) {
             let beyond = match hi {
                 Hi::Incl(h) => k < h.as_slice(),
@@ -265,10 +281,13 @@ impl Store {
                 Hi::Inf => true,
             };
             if lo.as_slice() <= k && beyond {
-                return Some(hi.clone());
+                found = Some((lo.clone(), hi.clone()));
+                break;
             }
         }
-        None
+        let (lo, hi) = found?;
+        self.used_lo.insert(lo);
+        Some(hi)
     }
 
     /// Smallest remote key greater than `k`.
@@ -465,28 +484,33 @@ impl Store {
         let mut s = Store::new(Some(rpc.clone()), at);
         s.probed = self.probed.clone();
         s.subprobe = self.subprobe.clone();
-        // Key pages first (they also tell which keys exist).
-        let reqs: Vec<(Vec<u8>, u32, Vec<u8>)> =
-            self.read_pages.iter().map(|(p, st, n)| (p.clone(), *n, st.clone())).collect();
-        let pages = rpc.keys_paged_many(&reqs, at)?;
-        for ((p, st, n), keys) in self.read_pages.iter().zip(pages) {
+        // Key pages the runtime used (they also tell which keys exist).
+        let lo_of = |p: &[u8], st: &[u8]| if st.is_empty() || st < p { p.to_vec() } else { st.to_vec() };
+        let pages: Vec<(Vec<u8>, Vec<u8>, u32)> = self
+            .read_pages
+            .iter()
+            .filter(|(p, st, _)| self.used_lo.contains(&lo_of(p, st)))
+            .cloned()
+            .collect();
+        let reqs: Vec<(Vec<u8>, u32, Vec<u8>)> = pages.iter().map(|(p, st, n)| (p.clone(), *n, st.clone())).collect();
+        let answers = rpc.keys_paged_many(&reqs, at)?;
+        for ((p, st, n), keys) in pages.iter().zip(answers) {
             s.add_page(p, st, keys, *n);
             s.read_pages.push((p.clone(), st.clone(), *n));
         }
-        // Values: every key read last time, plus every key of the pages just fetched.
-        let mut want: BTreeSet<Vec<u8>> = self.read_keys.iter().cloned().collect();
-        // Page keys whose values were used last time, or that are new since then.
+        // Values: every key the runtime read last time, plus the keys of those pages that were
+        // read last time or are new since.
+        let mut want: BTreeSet<Vec<u8>> = self.used.iter().cloned().collect();
         want.extend(
             s.unvalued
                 .iter()
-                .filter(|k| self.remote.contains_key(*k) || !self.remote_keys.contains(*k))
+                .filter(|k| self.used.contains(*k) || !self.remote_keys.contains(*k))
                 .cloned(),
         );
         let want: Vec<Vec<u8>> = want.into_iter().collect();
         let vals = rpc.storage_many(&want, at, KEYS_PER_CALL)?;
         s.counters.values += want.len() as u64;
         for (k, v) in want.into_iter().zip(vals) {
-            s.read_keys.insert(k.clone());
             s.remember_value(k, v);
         }
         Ok(s)
@@ -549,6 +573,13 @@ impl Hi {
             (Hi::Excl(a), Hi::Incl(b)) => b < a,
         }
     }
+}
+
+/// FETCH=minimal: fetch exactly the keys the runtime reads (no map listing, no read-ahead).
+/// Slower against a remote node, but the smallest recordings (offline test fixtures).
+fn minimal() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("FETCH").map(|v| v == "minimal").unwrap_or(false))
 }
 
 /// The prefix used to page keys after `k`: the storage item (32 bytes: pallet and item hash)

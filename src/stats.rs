@@ -106,7 +106,8 @@ pub fn rows(
     let horizons: Vec<u32> = s.horizon_days.iter().map(|d| (*d as f64 * BLOCKS_PER_DAY) as u32).collect();
     let i28 = s.horizon_days.iter().position(|d| *d == 28);
     let mut out = Vec::new();
-    for sn in c.subnets.iter().filter(|x| x.netuid != 0 && x.alpha_in > 0) {
+    // Subnets that have not started (no alpha outstanding yet) have no row, as on the site.
+    for sn in c.subnets.iter().filter(|x| x.netuid != 0 && x.alpha_in > 0 && x.alpha_out > 0) {
         let ti = sn.tao_in as f64 / 1e9;
         let ai = sn.alpha_in as f64 / 1e9;
         let mut ao = sn.alpha_out as f64 / 1e9;
@@ -397,7 +398,8 @@ pub fn csv(rows: &[Row], next: Option<&NextBlock>, s: &Settings) -> String {
 }
 
 /// Deregistration column: "now" for the subnet `get_network_to_prune` names; for immune subnets
-/// whose moving price is below that candidate's, the hours until their immunity ends.
+/// whose moving price is below that candidate's and whose immunity ends within 72 hours, the
+/// hours until it ends (they would be pruned before the candidate).
 pub fn dereg_marks(c: &ChainRaw, candidate: Option<u16>, immunity: u64) -> Vec<(u16, String)> {
     let mut v = Vec::new();
     let Some(cand) = candidate else { return v };
@@ -406,7 +408,7 @@ pub fn dereg_marks(c: &ChainRaw, candidate: Option<u16>, immunity: u64) -> Vec<(
     let now = c.block as u64;
     for s in c.subnets.iter().filter(|s| s.netuid != 0 && s.netuid != cand) {
         let ends = s.registered_at.saturating_add(immunity);
-        if now < ends && s.moving_price < cp {
+        if now < ends && s.moving_price < cp && ends - now <= 72 * 300 {
             let h = (ends - now) as f64 / 300.0;
             v.push((s.netuid, if h >= 10.0 { format!("{:.0}H", h) } else { format!("{:.1}H", h) }));
         }

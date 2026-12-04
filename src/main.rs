@@ -27,7 +27,7 @@ dtaostats-native [COMMAND]
   verify BLOCK|A..B ...  re-execute real blocks natively from their parent state and compare every
                          written key, every event and the state root with the chain; exit 1 on
                          any difference
-  forecast [BLOCKS]      time a forecast of BLOCKS blocks from the finalized head
+  forecast [BLOCKS [FROM]] time a forecast of BLOCKS blocks from the finalized head (or FROM)
   dump [BLOCK]           raw per-subnet chain values as JSON
   health [SECONDS]       exit 0 if OUT_DIR/dtaostats.json is younger than SECONDS (default 120)
   metadata-hash          print the runtime's RFC-78 metadata hash (used by scripts/build.sh)
@@ -51,7 +51,11 @@ fn main() {
         "follow" => run::follow(&cfg),
         "once" => run::once(&cfg, args.get(2).and_then(|b| b.parse().ok())),
         "verify" => verify_cmd(&cfg, &args[2..]),
-        "forecast" => run::forecast_timing(&cfg, args.get(2).and_then(|b| b.parse().ok()).unwrap_or(7200)),
+        "forecast" => run::forecast_timing(
+            &cfg,
+            args.get(2).and_then(|b| b.parse().ok()).unwrap_or(7200),
+            args.get(3).and_then(|b| b.parse().ok()),
+        ),
         "dump" => dump(&cfg, args.get(2).and_then(|b| b.parse().ok())),
         "health" => run::health(&cfg, args.get(2).and_then(|b| b.parse().ok()).unwrap_or(120)),
         "metadata-hash" => match metahash::compute() {
