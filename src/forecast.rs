@@ -111,7 +111,7 @@ fn accrual(before: u64, after: u64, epoch: bool, last: u64) -> u64 {
 /// Run block N+1's hooks on the state of N (the chain's `parent_hash` is N's hash).
 pub fn next_block(chain: &mut Chain, n: u32, hash_n: H256) -> Result<NextBlock, String> {
     let t = std::time::Instant::now();
-    let out = chain.run_batched(8, || {
+    let out = chain.run_batched(crate::sim::SPEC_ROUNDS, || {
         let slot = sim::current_slot() + 1;
         let subnets = netuids();
         let before: Vec<(NetUid, Snap)> = subnets.iter().map(|n| (*n, snap(*n))).collect();
@@ -281,7 +281,7 @@ pub fn forecast(
     let t0 = std::time::Instant::now();
     let mut chain = Chain::new(store);
     let mut res = ForecastResult { scenario: sc.label(), from_block: n, ..Default::default() };
-    let start = chain.run_batched(8, || {
+    let start = chain.run_batched(crate::sim::SPEC_ROUNDS, || {
         // Neurons that set weights in the last day keep doing so (with the same weights): their
         // `LastUpdate` is refreshed every tempo, so the activity cutoff does not silence the
         // epochs over a long horizon. Nobody else becomes active.
@@ -317,7 +317,7 @@ pub fn forecast(
         let pend = &pending_sell;
         // Accrued sales are sold together every SELL_EVERY blocks (and at each horizon).
         let do_sell = i % every == 0 || horizons.contains(&i);
-        let (header, sold, errs, vacc, upd, accrued) = chain.run_batched(8, || -> Result<_, String> {
+        let (header, sold, errs, vacc, upd, accrued) = chain.run_batched(crate::sim::SPEC_ROUNDS, || -> Result<_, String> {
             let mut upd: Vec<(u16, (u64, u64, u64, u64))> = Vec::new();
             let mut accrued: Vec<(u16, f64)> = Vec::new();
             let subnets = netuids();
@@ -435,14 +435,14 @@ pub fn forecast(
 /// rolled back). Prints milliseconds per block per part.
 pub fn bench(store: Store, n: u32, hash_n: H256, warm: u32, blocks: u32) -> Result<(), String> {
     let mut chain = Chain::new(store);
-    let mut slot = chain.run_batched(8, sim::current_slot)?;
+    let mut slot = chain.run_batched(crate::sim::SPEC_ROUNDS, sim::current_slot)?;
     let mut parent = hash_n;
     let mut totals: BTreeMap<&'static str, f64> = BTreeMap::new();
     for i in 1..=(warm + blocks) {
         slot += 1;
         let number = n + i;
         let t = std::time::Instant::now();
-        let header = chain.run_batched(8, || sim::empty_block(number, parent, slot))??;
+        let header = chain.run_batched(crate::sim::SPEC_ROUNDS, || sim::empty_block(number, parent, slot))??;
         let block_ms = t.elapsed().as_secs_f64() * 1e3;
         chain.commit();
         parent = sim::header_hash(&header);

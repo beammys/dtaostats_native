@@ -35,6 +35,9 @@ pub fn install_panic_hook() {
     }));
 }
 
+/// Speculative rounds per block before falling back to one-by-one reads.
+pub const SPEC_ROUNDS: usize = 40;
+
 pub type Changes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
 pub struct Chain {
@@ -85,7 +88,7 @@ impl Chain {
     pub fn run_batched<R>(&mut self, rounds: usize, f: impl Fn() -> R) -> Result<R, String> {
         let can = self.backend.store.borrow().rpc.is_some() && !self.backend.store.borrow().sealed;
         if can {
-            for _ in 0..rounds {
+            for round in 0..rounds {
                 self.backend.store.borrow_mut().speculative = true;
                 self.overlay.start_transaction();
                 SPECULATING.with(|s| s.set(true));
@@ -98,8 +101,12 @@ impl Chain {
                 };
                 if misses == (0, 0) && r.is_ok() && !faked {
                     let _ = self.overlay.commit_transaction();
+                    if round > 0 {
+                        log::debug!("dtaostats: block read in {} batched rounds", round + 1);
+                    }
                     return r;
                 }
+                log::debug!("dtaostats: speculative round {}: {} keys, {} key pages to fetch", round + 1, misses.0, misses.1);
                 let _ = self.overlay.rollback_transaction();
                 if misses == (0, 0) {
                     break;
