@@ -65,11 +65,9 @@ pub struct Row {
     pub liq_price: f64,
     pub root_prop: f64,
     pub yield_block: f64,
-    /// Price drop (percent) per configured horizon: root sells / root and miners sell.
+    /// Price drop (percent) per configured horizon, root selling its dividends.
     pub drop_root: Vec<Option<f64>>,
-    pub drop_root_miners: Vec<Option<f64>>,
     pub net_yield_4w: Option<f64>,
-    pub est_yield_4w: Option<f64>,
     pub miner_burned: f64,
     pub burnpct: f64,
     pub dereg: String,
@@ -97,7 +95,6 @@ pub fn rows(
     c: &ChainRaw,
     s: &Settings,
     root_only: Option<&ForecastResult>,
-    root_miners: Option<&ForecastResult>,
     dereg: &[(u16, String)],
 ) -> Vec<Row> {
     let r_tao = c.root_tao as f64 / 1e9;
@@ -131,11 +128,9 @@ pub fn rows(
             horizons.iter().map(|h| f.and_then(|f| f.drop_pct(sn.netuid, *h))).collect()
         };
         let drop_root = drops(root_only);
-        let drop_root_miners = drops(root_miners);
         let y4 = yield_block * BLOCKS_PER_DAY * 28.0;
         let combine = |d: Option<f64>| d.map(|d| ((1.0 + y4) * (1.0 - d / 100.0) - 1.0) * 100.0);
         let net = i28.and_then(|i| drop_root[i]).and_then(|d| combine(Some(d)));
-        let est = i28.and_then(|i| drop_root_miners[i]).and_then(|d| combine(Some(d)));
         out.push(Row {
             netuid: sn.netuid,
             registered_at: sn.registered_at.max(DTAO_START_BLOCK),
@@ -157,9 +152,7 @@ pub fn rows(
             root_prop,
             yield_block,
             drop_root,
-            drop_root_miners,
             net_yield_4w: net,
-            est_yield_4w: est,
             miner_burned: sn.miner_burned,
             burnpct: SITE_VALIDATOR_SHARE * sn.miner_burned,
             dereg: dereg.iter().find(|(n, _)| *n == sn.netuid).map(|x| x.1.clone()).unwrap_or_default(),
@@ -242,7 +235,8 @@ pub fn json(rows: &[Row], t: &Totals, next: Option<&NextBlock>, s: &Settings, m:
             zero_int(r.tao_dereg_excess),
             repr(r.liq_price),
             repr(r.root_prop),
-            opt(r.est_yield_4w),
+            // yield_4wpct needs the miners-sell scenario, which this lean build does not run.
+            "null",
             repr(r.burnpct),
         );
         // Optional keys the Part 1 frontend reads.
@@ -267,11 +261,10 @@ pub fn json(rows: &[Row], t: &Totals, next: Option<&NextBlock>, s: &Settings, m:
         for (i, d) in s.horizon_days.iter().enumerate() {
             let _ = write!(
                 o,
-                "{}\"{}d\": {{\"root\": {}, \"root_miners\": {}}}",
+                "{}\"{}d\": {}",
                 if i > 0 { ", " } else { "" },
                 d,
-                opt(r.drop_root.get(i).copied().flatten()),
-                opt(r.drop_root_miners.get(i).copied().flatten())
+                opt(r.drop_root.get(i).copied().flatten())
             );
         }
         o.push('}');
@@ -329,7 +322,7 @@ pub fn csv(rows: &[Row], next: Option<&NextBlock>, s: &Settings) -> String {
     o.push_str(CSV_HEADER);
     o.push_str(",trading_price,moving_price,dereg");
     for d in &s.horizon_days {
-        let _ = write!(o, ",price_drop_{d}d%,price_drop_{d}d_miners_sell%");
+        let _ = write!(o, ",price_drop_{d}d%");
     }
     o.push_str(",next_tao_in_emission,next_alpha_in_emission,next_alpha_out_emission,next_excess_tao,next_to_validators,next_to_miners,next_to_root,next_to_owner,next_epoch,native_yield_per_day%\n");
     let idx = |d: u32| s.horizon_days.iter().position(|x| *x == d);
@@ -367,11 +360,11 @@ pub fn csv(rows: &[Row], next: Option<&NextBlock>, s: &Settings) -> String {
             opt4(legacy(28)),
             opt4(r.net_yield_4w),
             f4(r.miner_burned * 100.0),
-            opt4(r.est_yield_4w),
+            "",
         );
         let _ = write!(o, ",{},{},{}", repr(r.trading_price), repr(r.moving_price), r.dereg);
         for i in 0..s.horizon_days.len() {
-            let _ = write!(o, ",{},{}", opt4(r.drop_root[i]), opt4(r.drop_root_miners[i]));
+            let _ = write!(o, ",{}", opt4(r.drop_root[i]));
         }
         match next.and_then(|n| n.subnets.get(&r.netuid)) {
             Some(f) => {

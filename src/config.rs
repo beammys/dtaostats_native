@@ -14,6 +14,8 @@ pub struct Config {
     pub catchup_max: u32,
     pub poll_ms: u64,
     pub verify_root: bool,
+    /// Start a new forecast at most every this many blocks.
+    pub forecast_every: u32,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -26,7 +28,7 @@ impl Config {
         let lf = level.parse::<log::LevelFilter>().map_err(|_| format!("LOG_LEVEL={level}: use error, warn, info or debug"))?;
         init_log(lf);
         let horizon_days = match env("HORIZON_DAYS") {
-            None => vec![1, 7, 28],
+            None => vec![1, 7],
             Some(v) => {
                 let mut d = Vec::new();
                 for x in v.split(',') {
@@ -63,7 +65,8 @@ impl Config {
             horizon_days,
             alpha_out,
             forecast,
-            keep_blocks: num("KEEP_BLOCKS", 7200)?,
+            keep_blocks: num("KEEP_BLOCKS", 600)?,
+            forecast_every: num("FORECAST_EVERY", 150)?.max(1) as u32,
             catchup_max: num("CATCHUP_MAX", 50)? as u32,
             poll_ms: num("POLL_MS", 1000)?,
             verify_root: env("VERIFY_ROOT").as_deref() != Some("off"),

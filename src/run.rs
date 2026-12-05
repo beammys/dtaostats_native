@@ -12,8 +12,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const ROOT_SELLS: Scenario = Scenario { root_sells: true, miners_sell: false, validators_sell: false, sell_fraction: 1.0, keep_active: true };
-pub const ROOT_AND_MINERS_SELL: Scenario =
-    Scenario { root_sells: true, miners_sell: true, validators_sell: false, sell_fraction: 1.0, keep_active: true };
 
 /// The latest complete forecast per scenario, and the one being computed.
 #[derive(Default)]
@@ -30,14 +28,21 @@ impl Slot {
 
 #[derive(Clone, Default)]
 pub struct Forecasts {
-    slots: Arc<Mutex<[Slot; 2]>>,
+    slots: Arc<Mutex<[Slot; 1]>>,
     running: Arc<std::sync::atomic::AtomicUsize>,
+    /// Block the last forecast started from.
+    last_start: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Forecasts {
-    fn get(&self) -> (Option<ForecastResult>, Option<ForecastResult>) {
-        let s = self.slots.lock().expect("forecast lock");
-        (s[0].shown(), s[1].shown())
+    fn get(&self) -> Option<ForecastResult> {
+        self.slots.lock().expect("forecast lock")[0].shown()
+    }
+
+    /// A new forecast is due: none running and the last one started `every` blocks ago or more.
+    fn due(&self, n: u32, every: u32) -> bool {
+        let last = self.last_start.load(std::sync::atomic::Ordering::SeqCst);
+        !self.busy() && (last == 0 || n >= last + every)
     }
 
     fn busy(&self) -> bool {
@@ -47,7 +52,8 @@ impl Forecasts {
     /// Start both scenarios from `store` (block `n`) on their own threads and node connections.
     fn start(&self, cfg: &Config, store: &Store, n: u32, hash: H256) {
         let horizons: Vec<u32> = cfg.horizon_days.iter().map(|d| d * 7200).collect();
-        for (i, sc) in [ROOT_SELLS, ROOT_AND_MINERS_SELL].into_iter().enumerate() {
+        self.last_start.store(n, std::sync::atomic::Ordering::SeqCst);
+        for (i, sc) in [ROOT_SELLS].into_iter().enumerate() {
             let mut st = store.clone();
             st.rpc = Some(cfg.rpc());
             st.root_of_at = None;
@@ -120,7 +126,7 @@ pub fn compute_block(
     }
     // A clean copy of the state cache (before the next-block run touches the overlay) seeds the
     // forecasts.
-    if start_forecast && cfg.forecast && !fc.busy() {
+    if start_forecast && cfg.forecast && fc.due(n, cfg.forecast_every) {
         let st = chain.backend.store.borrow().clone();
         fc.start(cfg, &st, n, hash);
     }
@@ -133,9 +139,9 @@ pub fn compute_block(
     };
     let exec_s = t1.elapsed().as_secs_f64();
     let settings = cfg.settings();
-    let (f_root, f_miners) = fc.get();
+    let f_root = fc.get();
     let marks = stats::dereg_marks(&raw, raw.prune_candidate, raw.network_immunity_period);
-    let rows = stats::rows(&raw, &settings, f_root.as_ref(), f_miners.as_ref(), &marks);
+    let rows = stats::rows(&raw, &settings, f_root.as_ref(), &marks);
     let totals = stats::totals(&raw, &rows, next.as_ref());
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let hash_s = crate::rpc::hex_h256(&hash);
@@ -145,7 +151,8 @@ pub fn compute_block(
         "block_timestamp_ms": raw.timestamp_ms,
         "alpha_out": format!("{:?}", cfg.alpha_out).to_lowercase(),
         "root_sell_flag_next": next.as_ref().map(|x| x.root_sell_flag),
-        "forecast_scenarios": {"price_drop.root": ROOT_SELLS.label(), "price_drop.root_miners": ROOT_AND_MINERS_SELL.label()},
+        "forecast_scenario": ROOT_SELLS.label(),
+        "forecast_every_blocks": cfg.forecast_every,
         "forecast_horizons_reached": f_root.as_ref().map(|f| f.points.iter().map(|p| p.blocks).collect::<Vec<_>>()),
         "forecast_run_s": f_root.as_ref().map(|f| f.run_s),
     });
@@ -371,7 +378,7 @@ pub fn forecast_timing(cfg: &Config, blocks: u32, from: Option<u64>) -> i32 {
         log::info!("next block #{} again, state cached: hooks {:.1} ms", n + 1, nb.exec_ms);
     }
     let hz = [blocks / 4, blocks / 2, blocks];
-    for sc in [ROOT_SELLS, ROOT_AND_MINERS_SELL] {
+    for sc in [ROOT_SELLS] {
         let r = forecast::forecast(store.clone(), n, hash, &hz, sc, |p| {
             log::info!("  {}: {} blocks after {:.1}s ({:.0} blocks/s)", p.scenario, p.points.last().map(|x| x.blocks).unwrap_or(0), p.run_s, p.blocks_per_s);
         });
