@@ -100,6 +100,7 @@ pub struct Store {
     spec_keys: BTreeSet<Vec<u8>>,
     spec_pages: Vec<(Vec<u8>, Vec<u8>, u32)>,
     spec_root_faked: bool,
+    spec_probe: HashSet<Vec<u8>>,
     /// Storage-map prefixes already listed once.
     probed: HashSet<Vec<u8>>,
     /// Per large map: (sub-range listings, keys they found).
@@ -172,6 +173,15 @@ impl Store {
         if self.speculative {
             if self.unvalued.contains(k) || !self.known_absent(k) {
                 self.spec_keys.insert(k.to_vec());
+                // First miss in this storage map: list it too, so that later reads of absent
+                // keys in a small map (per-block keys in forecasts) are answered locally.
+                if k.len() > 32 && !minimal() {
+                    let p = k[..32].to_vec();
+                    if !self.probed.contains(&p) && !self.spec_probe.contains(&p) {
+                        self.spec_probe.insert(p.clone());
+                        self.spec_pages.push((p.clone(), p, PAGE_KEYS));
+                    }
+                }
             }
             return Ok(None);
         }
@@ -307,7 +317,10 @@ impl Store {
         let mut k = k.to_vec();
         for _ in 0..1_000_000 {
             let Some(hi) = self.covering_after(&k) else {
-                let p = page_prefix(&k);
+                // A key we do not know as an existing key is an iteration prefix
+                // (`iter_prefix`): list exactly that range. A known key is a continuation:
+                // list onwards within its storage item.
+                let p = if k.len() > 32 && !self.remote_keys.contains(&k) { k.clone() } else { page_prefix(&k) };
                 if self.speculative {
                     self.spec_pages.push((p, k, PAGE_KEYS));
                     return Ok(None);
@@ -448,6 +461,9 @@ impl Store {
     /// Fetch what a speculative run missed, in batched calls.
     pub fn resolve_speculation(&mut self) -> Result<(), String> {
         let rpc = self.rpc()?.clone();
+        for p in std::mem::take(&mut self.spec_probe) {
+            self.probed.insert(p);
+        }
         let mut pages = std::mem::take(&mut self.spec_pages);
         pages.sort();
         pages.dedup();
@@ -462,6 +478,11 @@ impl Store {
         }
         let keys: Vec<Vec<u8>> =
             std::mem::take(&mut self.spec_keys).into_iter().filter(|k| !self.remote.contains_key(k)).collect();
+        if std::env::var_os("SPEC_TRACE").is_some() {
+            for k in &keys {
+                eprintln!("spec-miss key 0x{}", hex::encode(k));
+            }
+        }
         if !keys.is_empty() {
             let vals = rpc.storage_many(&keys, self.at, KEYS_PER_CALL)?;
             self.counters.values += keys.len() as u64;

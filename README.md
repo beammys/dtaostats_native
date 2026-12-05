@@ -48,11 +48,19 @@ docker compose up -d        # builds against subtensor v498 and follows ws://hos
 ```
 
 - `src/backend.rs` — an `sp_state_machine::Backend` whose storage is the node's state at one
-  block hash. Values are fetched on first use and cached; the first miss in a storage map lists
-  the map (`state_getKeysPaged`), so iteration and absent keys are answered locally; every key
-  and key range the runtime used is recorded and fetched again for the next block in a few
-  batched calls (`state_queryStorageAt`). When asked for a storage root it computes the real
-  trie root from read proofs (used by `verify`).
+  block hash. Values are fetched on first use and cached; listed key ranges
+  (`state_getKeysPaged`) answer iteration and absent keys locally; every key and key range the
+  runtime used is fetched again for the next block in a few batched calls
+  (`state_queryStorageAt`). When asked for a storage root it computes the real trie root from
+  read proofs (`state_getReadProof`; used by `verify`).
+- **Batched speculative reads** (`Chain::run_batched`). The runtime reads storage one key at a
+  time, and each key can depend on the previous one, so a cold block would cost thousands of
+  sequential node round trips. Instead each block first runs *speculatively*: whatever the cache
+  cannot answer is recorded (and treated as absent) rather than fetched; everything recorded is
+  fetched in one batch and the block runs again, until a run needs nothing new — that run read
+  only real values and is kept. A cold block then needs a handful of batched calls (state of
+  block 9,651,270 from the public archive node: 1.3 s instead of 35 s); with a warm cache the
+  first run already needs nothing, so it costs nothing extra.
 - `src/sim.rs` — runs runtime code inside `sp_state_machine::Ext` (exactly how a node executes a
   native runtime). Nothing of subtensor is re-implemented: we call `Executive::initialize_block`,
   `apply_extrinsic`, `finalize_block`, pallet getters and storage types.
@@ -122,11 +130,13 @@ In Docker: `docker compose run --rm dtaostats-native verify head`.
 | `HORIZON_DAYS` | `1,7` | forecast horizons in days (any list, 1..365; add 28 for the 4-week columns) |
 | `FORECAST_EVERY` | `150` | start a new forecast at most every this many blocks |
 | `FORECAST` | `on` | `off`: no forecasts (price-drop columns empty) |
+| `NEXT_BLOCK` | `on` | `off`: skip the next-block run (no `next` fields, no `locked_increase`) |
 | `ALPHA_OUT` | `site` | `site`: SubnetAlphaOut + dtaostats.io's fixed patch (see below); `chain`: as stored |
 | `KEEP_BLOCKS` | `600` | per-block JSON files kept (0 = all) |
 | `CATCHUP_MAX` | `50` | blocks processed one by one after a pause; further behind jumps to the head |
 | `POLL_MS` | `1000` | finalized-head poll interval |
 | `RPC_MAX_BATCH` | `32` | requests per JSON-RPC batch (lower for public endpoints) |
+| `RPC_MAX_SCAN_BATCH` | `8` | key-listing requests per batch (the expensive ones for a node) |
 | `VERIFY_ROOT` | `on` | `verify` also computes the post-state root |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` |
 | `SUBTENSOR_TAG` | from `SUBTENSOR_TAG` file | build argument: another release (see Upgrading) |
@@ -213,27 +223,31 @@ have passed since it started.
    it must equal N's header `state_root`. Equal roots mean the whole post-state is the chain's
    — no write was missed or added.
 
-Results on main-network blocks (spec 498), all **PASS**:
+Results on main-network blocks (spec 498), all **PASS** (`verify` against the public endpoints):
 
-| Block | Extrinsics | Keys written (by hooks) | All equal | Events (hooks) | All equal | State root |
+| Block | Extrinsics | Keys written (by hooks) | Equal | Events (from hooks) | Equal | State root |
 |---|---|---|---|---|---|---|
-| 9,651,613 * | 25 | 4,231 (4,080) | 4,228 | 248 (158) | yes | — |
-| 9,651,661 | 19 | 3,888 (3,737) | 3,888 | 260 (156) | yes | **equal** |
-| 9,651,962 | 20 | 5,281 (5,174) | 5,281 | 227 (162) | yes | **equal** |
+| 9,651,661 | 19 | 3,888 (3,737) | all | 260 (156) | all | **equal** |
+| 9,651,962 | 20 | 5,281 (5,174) | all | 227 (162) | all | **equal** |
+| 9,652,318 | 7 | 3,013 (2,973) | all | 179 (156) | all | **equal** |
+| 9,652,319 | 33 | 4,297 (3,072) | all | 382 (156) | all | **equal** |
+| 9,652,320 | 12 | 4,428 (4,215) | all | 268 (226) | all | **equal** |
+| 9,652,321 | 15 | 5,202 (5,123) | all | 227 (177) | all | **equal** |
+| 9,652,322 | 11 | 5,225 (5,167) | all | 205 (163) | all | **equal** |
+| 9,652,574 | 6 | 2,997 (2,954) | all | 176 (154) | all | **equal** |
 
-\* The first run, before the backend computed storage roots: the only 3 differing keys were
-`Ethereum::CurrentBlock`, `Ethereum::BlockHash` and `System::Digest`, which embed the
-intermediate state root (Frontier stores it in its Ethereum block header). Since the backend
-computes real roots, those are equal too and the final root matches the header.
+In every block the hooks wrote the coinbase/epoch storage of all 134 subnets
+(`subnets_touched_by_hooks`), and every hook event record (`Phase::Initialization`: emissions,
+epoch payouts, the chain's own swaps, ...) is identical byte for byte (`hook_records_equal`).
+The state-root check is stronger than any per-record comparison: it proves that the native run
+produced exactly the chain's post-state, with no write missed or added.
 
-In every block the hooks wrote the coinbase/epoch storage of all 134 subnets (the
-`subnets_touched_by_hooks` field) and every hook event record (`Phase::Initialization`:
-emissions, epoch payouts, swaps of the chain's own buys, ...) is identical, byte for byte. The
-state-root check is stronger than any per-record comparison: it proves the native run produced
-exactly the chain's post-state.
+(An early run of 9,651,613, before the backend computed storage roots, differed in exactly three
+keys — `Ethereum::CurrentBlock`, `Ethereum::BlockHash`, `System::Digest` — because Frontier
+stores the intermediate state root in its Ethereum block header. With real roots they match.)
 
-Block 9,651,962 is recorded in `tests/fixtures/verify-9651962.json.gz` and re-verified offline by
-`cargo test` (0.25 s). Reproduce against any node that has the parent state:
+Block 9,652,574 is recorded in `tests/fixtures/verify-9652574.json.gz` and re-verified offline by
+`cargo test` (0.2 s). Reproduce against any node that has the parent state:
 
 ```
 dtaostats-native verify head                 # the finalized head
