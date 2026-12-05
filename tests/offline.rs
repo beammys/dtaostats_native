@@ -17,6 +17,9 @@ fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_dtaostats-native"));
     c.env("NODE_URL", "ws://127.0.0.1:1") // never contacted: every answer is replayed
         .env("LOG_LEVEL", "warn")
+        // The fixtures were recorded with these (they shape the requests).
+        .env("FETCH", "minimal")
+        .env("RPC_MAX_BATCH", "16")
         .env_remove("RPC_RECORD");
     c
 }

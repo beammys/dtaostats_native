@@ -434,7 +434,7 @@ impl Store {
                 want.extend(page);
             }
         }
-        let mut fetch = |keys: &[Vec<u8>], st: &mut Store| -> Result<(), String> {
+        let fetch = |keys: &[Vec<u8>], st: &mut Store| -> Result<(), String> {
             for chunk in keys.chunks(1000) {
                 for n in rpc.read_proof(chunk, st.at)? {
                     st.proof_nodes.insert(n);
@@ -473,9 +473,6 @@ impl Store {
         Err("state root not computable".into())
     }
 
-    pub fn local_len(&self) -> usize {
-        self.local.len()
-    }
 
     /// A store for another block that starts with the keys and key ranges this one used, fetched
     /// again at `at` in a few batched calls.
@@ -516,50 +513,7 @@ impl Store {
         Ok(s)
     }
 
-    /// Everything known, as (key, value) pairs (for snapshots / offline fixtures).
-    pub fn export(&self) -> (Vec<(Vec<u8>, Option<Vec<u8>>)>, Vec<(Vec<u8>, String, String)>) {
-        let mut vals: Vec<_> = self.remote.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        vals.sort();
-        let ranges = self
-            .covered
-            .iter()
-            .map(|(lo, hi)| {
-                let h = match hi {
-                    Hi::Incl(h) => format!("incl:{}", hex::encode(h)),
-                    Hi::Excl(h) => format!("excl:{}", hex::encode(h)),
-                    Hi::Inf => "inf".to_string(),
-                };
-                (lo.clone(), String::new(), h)
-            })
-            .collect();
-        (vals, ranges)
-    }
 
-    /// Rebuild a sealed (offline) store from `export`.
-    pub fn import(
-        at: H256,
-        vals: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-        ranges: Vec<(Vec<u8>, String)>,
-    ) -> Result<Store, String> {
-        let mut s = Store::new(None, at);
-        s.sealed = true;
-        for (k, v) in vals {
-            s.remember_value(k, v);
-        }
-        for (lo, h) in ranges {
-            let hi = if h == "inf" {
-                Hi::Inf
-            } else if let Some(x) = h.strip_prefix("incl:") {
-                Hi::Incl(hex::decode(x).map_err(|e| e.to_string())?)
-            } else if let Some(x) = h.strip_prefix("excl:") {
-                Hi::Excl(hex::decode(x).map_err(|e| e.to_string())?)
-            } else {
-                return Err(format!("bad range end {h}"));
-            };
-            s.covered.insert(lo, hi);
-        }
-        Ok(s)
-    }
 }
 
 impl Hi {
