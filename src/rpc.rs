@@ -42,6 +42,8 @@ pub struct Rpc {
     pub stats: Arc<RpcStats>,
     /// Largest number of requests put in one JSON-RPC batch.
     pub max_batch: usize,
+    /// Largest number of key-page requests in one batch.
+    pub max_scan_batch: usize,
 }
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -82,6 +84,7 @@ impl Rpc {
             ws_url: url.to_string(),
             stats: Arc::new(RpcStats::default()),
             max_batch: std::env::var("RPC_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(32),
+            max_scan_batch: std::env::var("RPC_MAX_SCAN_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
         }
     }
 
@@ -388,7 +391,14 @@ impl Rpc {
             .iter()
             .map(|(p, c, s)| ("state_getKeysPaged", json!([to_hex(p), c, to_hex(s), at_s])))
             .collect();
-        self.batch(&calls)?.iter().map(parse_keys).collect()
+        // Key scans are the expensive requests for a node: smaller batches.
+        let mut out = Vec::with_capacity(calls.len());
+        for chunk in calls.chunks(self.max_scan_batch.max(1)) {
+            for v in self.batch(chunk)? {
+                out.push(parse_keys(&v)?);
+            }
+        }
+        Ok(out)
     }
 
     /// Storage proof (trie nodes) for `keys` at a block.

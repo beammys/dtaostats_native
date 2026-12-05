@@ -4211,6 +4211,7 @@ dependencies = [
  "substrate-fixed",
  "subtensor-runtime-common",
  "subtensor-swap-interface",
+ "trie-db",
  "tungstenite",
  "ureq",
 ]
