@@ -1,10 +1,25 @@
-# dtaostats native
+# dtaostats native — full scenarios (v3)
 
 dtaostats.io's per-subnet numbers, computed by **subtensor's own runtime code** (Rust, linked as a
 library at the live release's tag) running natively on your node's state. One `dtaostats.json`
 and one `dtaostats.csv` per finalized block, in the live site's format, plus next-block flows
-and 1/7/28-day forecasts that come from executing the chain's block hooks, not from a
-re-implementation of its economics.
+and 1/7/28-day forecasts that come from executing the chain's block hooks.
+
+**This is the full-scenario variant.** Same engine and `verify` as the other builds, plus:
+
+- a **scenario matrix**: any number of forecasts side by side (`SCENARIOS`, default
+  `hold,root,root+miners`), each a combination of sellers — root, miners, validators, the subnet
+  owner — with the fraction each group sells (`ROOT_SELL`, `MINER_SELL`, `VALIDATOR_SELL`,
+  `OWNER_SELL`), including `hold` (nobody sells: the chain's own dynamics alone);
+- **forecast yields**: the validator alpha the runtime actually pays over each horizon, per
+  subnet (`forecast_yield`), next to the site's linear yield formula;
+- **daily price paths**: `forecast.json` with every subnet's pool price and yield for each
+  simulated day of every scenario;
+- a **complete per-block archive**: `blocks/dtaostats-<block>.json` *and* `.csv` for every
+  finalized block, kept forever by default (`KEEP_BLOCKS=0`).
+
+It costs more CPU (one thread per scenario) and disk (about 230 KB per block, ~1.6 GB/day) than
+the default build.
 
 ```
 docker compose up -d        # builds against subtensor v498 and follows ws://host.docker.internal:9944
@@ -111,9 +126,16 @@ In Docker: `docker compose run --rm dtaostats-native verify head`.
 | `NODE_URL` | `ws://127.0.0.1:9944` (`ws://host.docker.internal:9944` in Docker) | node RPC; `ws://`, `wss://`, `http://`, `https://` |
 | `OUT_DIR` | `./data` (`/data` in Docker) | output folder |
 | `HORIZON_DAYS` | `1,7,28` | forecast horizons in days (any list, 1..365) |
+| `SCENARIOS` | `hold,root,root+miners` | forecasts to run, comma-separated; each `hold` or sellers joined by `+` from `root`, `miners`, `validators`, `owner` |
+| `ROOT_SELL` | `1` | fraction (0..1) of root's alpha dividends sold in scenarios with `root` |
+| `MINER_SELL` | `1` | fraction of miners' incentive (after the chain's withholding) sold with `miners` |
+| `VALIDATOR_SELL` | `1` | fraction of alpha validators'/stakers' dividends sold with `validators` |
+| `OWNER_SELL` | `1` | fraction of the owner cut sold with `owner` |
+| `KEEP_ACTIVE` | `on` | neurons active at the start keep setting their weights during forecasts |
+| `ARCHIVE_CSV` | `on` | also write `blocks/dtaostats-<block>.csv` |
 | `FORECAST` | `on` | `off`: no forecasts (price-drop columns empty) |
 | `ALPHA_OUT` | `site` | `site`: SubnetAlphaOut + dtaostats.io's fixed patch (see below); `chain`: as stored |
-| `KEEP_BLOCKS` | `7200` | per-block JSON files kept (0 = all) |
+| `KEEP_BLOCKS` | `0` | per-block files kept (0 = all) |
 | `CATCHUP_MAX` | `50` | blocks processed one by one after a pause; further behind jumps to the head |
 | `POLL_MS` | `1000` | finalized-head poll interval |
 | `RPC_MAX_BATCH` | `32` | requests per JSON-RPC batch (lower for public endpoints) |
@@ -153,7 +175,10 @@ immunity ends, e.g. `"16H"`; else `""`), `registered_at` (as the site prints it:
 dTAO launch block 4,920,350). Then ours:
 
 - `eq_price`, `alpha_protocol`, `yield_per_day` (site formula, %), `miner_burned`, `net_yield_4wpct`;
-- `price_drop`: `{"1d": {"root": %, "root_miners": %}, "7d": …, "28d": …}` from the forecasts;
+- `price_drop`: `{"1d": {"hold": %, "root": %, "root+miners": %}, "7d": …, "28d": …}`, one entry per
+  scenario in `SCENARIOS` order;
+- `forecast_yield`: `{"1d": %, "7d": %, "28d": %}`: validator alpha accrued over the horizon in the
+  first scenario's run, over the staked alpha at the start;
 - `next`: what block N+1's hooks do to the subnet, from running them: `tao_in_emission`,
   `alpha_in_emission`, `alpha_out_emission`, `excess_tao` (chain buy), `to_validators`,
   `to_miners`, `to_root`, `to_owner` (pending-bucket accruals), `epoch` (the subnet's epoch pays out
@@ -170,25 +195,33 @@ started from), `horizon_days`, `meta`.
 
 The site's 29 columns in its order (`sn, registered_at, price, low_price, low_price/price%,
 eq_price, … , net_yield_per_4week%, miner_burn, est_yield_per_4week%`), Python formatting
-(`repr` floats, `%.4f` percentages), then `trading_price, moving_price, dereg`, a
-`price_drop_<d>d%` / `price_drop_<d>d_miners_sell%` pair per horizon, and the `next_*` flows.
-The legacy `price_drop_one_day%` / `one_week%` / `four_weeks%` columns are filled when 1, 7 and 28
-are among `HORIZON_DAYS`.
+(`repr` floats, `%.4f` percentages), then `trading_price, moving_price, dereg`, per horizon a
+`price_drop_<d>d_<scenario>%` column per scenario and `forecast_yield_<d>d%`, and the `next_*`
+flows. The legacy `price_drop_*` columns use the `root` scenario and `est_yield_per_4week%` the
+`root+miners` scenario, when those are in `SCENARIOS` (and 1, 7, 28 in `HORIZON_DAYS`).
+
+### forecast.json
+
+Per scenario: `from_block`, `run_s`, `start_price` per subnet, and `days`: one entry per
+simulated day with `price` (tao_in/alpha_in) and `yield_pct` (validator alpha accrued so far over
+the starting staked alpha) per subnet. Rewritten with every block from the shown forecasts.
 
 ### Forecasts
 
 From block N, empty blocks are made up (Aura slot + 1, timestamp inherent) and run through
 `Executive` with every hook — coinbase, epochs with the stored weights, moving prices, root
 proportion, `on_idle` work — so emission shares, injections, chain buys, the root-sell switch and
-the price EMA evolve as the chain's code makes them evolve. Scenarios (selling through the
-runtime's own pool swap, with its fee, in the block the alpha accrues):
+the price EMA evolve as the chain's code makes them evolve. Sellers (selling through the runtime's own pool swap, with its fee, in the block the alpha
+accrues; each scenario combines any of them, `hold` none):
 
-- `root`: root stakers sell the alpha dividends root accrues (`PendingRootAlphaDivs`) — the site's
-  "price drop due to root selling";
-- `root_miners`: and miners sell their incentive (`PendingServerEmission`) except the part the
-  chain withholds (`MinerBurned`) — the site's "including miner sell pressure".
+- `root`: the alpha dividends root accrues (`PendingRootAlphaDivs`) — the site's "price drop due
+  to root selling";
+- `miners`: miners' incentive (`PendingServerEmission`) except the part the chain withholds
+  (`MinerBurned`) — the site's "including miner sell pressure";
+- `validators`: alpha validators'/stakers' dividends (`PendingValidatorEmission`);
+- `owner`: the owner cut (`PendingOwnerCut`).
 
-Both run in parallel threads, each on its own node connection. While the first runs are in
+All scenarios run in parallel threads, each on its own node connection. While the first runs are in
 progress, each horizon is published as soon as it is reached; afterwards the last complete run
 is shown and a new one starts from the newest block.
 
@@ -205,14 +238,73 @@ is shown and a new one starts from the newest block.
    it must equal N's header `state_root`. Equal roots mean the whole post-state is the chain's
    — no write was missed or added.
 
-RESULTS_PLACEHOLDER
+Results on main-network blocks (spec 498), all **PASS**:
+
+| Block | Extrinsics | Keys written (by hooks) | All equal | Events (hooks) | All equal | State root |
+|---|---|---|---|---|---|---|
+| 9,651,613 * | 25 | 4,231 (4,080) | 4,228 | 248 (158) | yes | — |
+| 9,651,661 | 19 | 3,888 (3,737) | 3,888 | 260 (156) | yes | **equal** |
+| 9,651,962 | 20 | 5,281 (5,174) | 5,281 | 227 (162) | yes | **equal** |
+
+\* The first run, before the backend computed storage roots: the only 3 differing keys were
+`Ethereum::CurrentBlock`, `Ethereum::BlockHash` and `System::Digest`, which embed the
+intermediate state root (Frontier stores it in its Ethereum block header). Since the backend
+computes real roots, those are equal too and the final root matches the header.
+
+In every block the hooks wrote the coinbase/epoch storage of all 134 subnets (the
+`subnets_touched_by_hooks` field) and every hook event record (`Phase::Initialization`:
+emissions, epoch payouts, swaps of the chain's own buys, ...) is identical, byte for byte. The
+state-root check is stronger than any per-record comparison: it proves the native run produced
+exactly the chain's post-state.
+
+Block 9,651,962 is recorded in `tests/fixtures/verify-9651962.json.gz` and re-verified offline by
+`cargo test` (0.25 s). Reproduce against any node that has the parent state:
+
+```
+dtaostats-native verify head                 # the finalized head
+dtaostats-native verify 9651960..9651970     # consecutive blocks share the cache: faster
+```
+
+Each run prints one JSON line per block (keys written/equal, differing keys with their storage
+names, event comparison, both roots, timings) and a summary line; the exit code is 1 if any
+block differs.
 
 ## Comparison with dtaostats.io
 
 `tests/fixtures/dtaostats-9651270.{json,csv}` are the live site's files of 2026-12-04, block
 9,651,270. `cargo test` recomputes that block offline (recorded node answers) and checks:
 
-COMPARE_PLACEHOLDER
+| Field | Agreement at block 9,651,270 (132 subnets) |
+|---|---|
+| subnets and their order (ascending price) | identical |
+| `price`, `tao_in`, `alpha_in`, `alpha_out`, `alpha_protocol`, `registered_at` | identical strings in all 132 rows |
+| `low_price`, `eq_price`, `tao_locked`, `liq_price`, `alpha_ratio`, `root_prop`, `trading_price` | equal to ≤ 2·10⁻¹⁵ relative (last float digit) |
+| `alpha_held`, `alpha_burned` | equal to ≤ 8·10⁻¹³ relative: the site sums individual holdings, we read the chain's `TotalAlphaStaked`; they differ by a few rao |
+| percentage columns (`low_price/price%`, `alpha_burned%`, `liq_price/price%`, the four `yield_per_*%`) | identical strings in all 132 rows |
+| `tao_dereg_excess` | 81 identical; the rest within 6·10⁻⁵ relative (the site's input differs slightly; same formula) |
+| `burnpct` / `miner_burn` | 126 of 132 equal; on subnets 12, 43, 44, 57, 93, 120 the site's miner-burn figure is not the chain's `MinerBurned` at that block (it appears to come from a later epoch or another source) |
+| `price_drop_*`, `net_yield_per_4week%`, `est_yield_per_4week%`, `yield_4wpct` | model outputs, see below |
+
+Differences from dtaostats.io, by design:
+
+- **Price drops come from the chain's code.** The site simulates root selling with its own
+  simplified pool model in steps of 20 blocks (`tokenomics.py --step 20`). Here every block of the
+  horizon runs subtensor's hooks: the emission split, the TAO/alpha injection, the chain's own
+  buys with excess TAO (which make prices *rise* on subnets with protocol alpha), moving prices,
+  the root-sell switch (root dividends are recycled when Σ moving prices ≤ 1), epochs, and the
+  balancer pool's swap math and fee for every sale. The numbers therefore differ from the site's
+  — the owners asked for the current live release as the target.
+- `yield_per_*%` keep the site's formula (0.41 × (1 − root_prop) × α emission / staked α) for
+  compatibility; `next.native_yield_per_day` is the validator alpha the chain actually accrues
+  in the next block (it uses each subnet's own emission split, e.g. 0.47 validator share on
+  subnet 72), and `net_yield_per_4week%` / `est_yield_per_4week%` combine the site-formula yield
+  with our forecast price drops as the site does: `(1 + y)·(1 − drop) − 1`.
+- `alpha_out` includes, by default, the site's fixed patch (17,473 α on netuids 1–64, 4,950 on 65,
+  2,003 on 66); `ALPHA_OUT=chain` reports `SubnetAlphaOut` as stored (this also changes
+  `alpha_burned` and `root_prop`).
+- `locked_increase` is measured: Σ `tao_locked` after block N+1's hooks minus before.
+- `dereg`: `"now"` is the chain's own prune candidate (`get_network_to_prune`); the site's other
+  markers are not reproduced.
 
 ## Speed and resources
 
@@ -240,4 +332,20 @@ good files in place.
 
 ## Known limits
 
-LIMITS_PLACEHOLDER
+- **Forecasts are a model.** Besides the scenario's sales nobody transacts: no staking, no
+  weight changes (neurons that set weights in the last day keep their weights and stay active;
+  their `LastUpdate` is refreshed every 360 blocks), no registrations, no governance, no drand
+  pulses (commit-reveal weights are not revealed), timestamps follow the Aura slot. Root sells
+  its dividends as they accrue, every block, like the site's model; on chain, root dividends go
+  to baskets and are sold only when stakers claim.
+- **Run time of the 4-week forecast.** 201,600 blocks through the full runtime per scenario (see
+  Speed); until the first run reaches a horizon its fields are `null` / empty, after that the last
+  complete run is shown and `forecast_block` says where it started.
+- **Node.** Designed for a local full or archive node (`state_getKeysPaged`,
+  `state_queryStorageAt`, `state_getReadProof` must be enabled — they are in `--rpc-methods safe`).
+  `verify` needs the parent block's state: a pruned node keeps only recent blocks. Public
+  endpoints work but rate-limit heavily; the client backs off and retries.
+- **Runtime upgrades.** One binary links one runtime spec. On a spec mismatch the loop leaves
+  the last good files in place and logs what to rebuild.
+- **Child tries.** If a verified block changes child storage (contracts), the root comparison is
+  skipped and reported; all other comparisons still run.
