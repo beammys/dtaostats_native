@@ -18,6 +18,8 @@ pub struct Config {
     pub scenarios: Vec<crate::forecast::Scenario>,
     /// Write a CSV per block next to the per-block JSON.
     pub archive_csv: bool,
+    /// Run block N+1's hooks for the next-block flows.
+    pub next_block: bool,
 }
 
 /// `hold`, `root`, `root+miners`, `root+miners+validators+owner`, ...: who sells; how much of
@@ -118,6 +120,7 @@ impl Config {
             catchup_max: num("CATCHUP_MAX", 50)? as u32,
             poll_ms: num("POLL_MS", 1000)?,
             verify_root: env("VERIFY_ROOT").as_deref() != Some("off"),
+            next_block: env("NEXT_BLOCK").as_deref() != Some("off"),
         })
     }
 
