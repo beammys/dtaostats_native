@@ -88,6 +88,9 @@ impl log::Log for Logger {
     fn enabled(&self, m: &log::Metadata) -> bool {
         // The runtime logs a lot at debug level; show only our own crate's debug lines.
         // The runtime's own info/debug lines (every apply_extrinsic, ...) are noise here.
+        if crate::sim::speculating() {
+            return false;
+        }
         let ours = m.target().starts_with("dtaostats");
         m.level() <= self.0 && (ours || m.level() <= log::Level::Warn)
     }

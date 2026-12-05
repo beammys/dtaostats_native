@@ -47,6 +47,7 @@ fn main() {
     };
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("follow");
     rpc::start_recording();
+    sim::install_panic_hook();
     let code = match cmd {
         "follow" => run::follow(&cfg),
         "once" => run::once(&cfg, args.get(2).and_then(|b| b.parse().ok())),
@@ -112,7 +113,7 @@ fn dump(cfg: &config::Config, block: Option<u64>) -> i32 {
         },
     };
     let mut chain = Chain::new(Store::new(Some(rpc.clone()), hash));
-    match chain.run(state::chain) {
+    match chain.run_batched(8, state::chain) {
         Ok(raw) => {
             println!("{}", serde_json::to_string_pretty(&raw).unwrap_or_default());
             0

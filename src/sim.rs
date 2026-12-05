@@ -15,6 +15,26 @@ use sp_runtime::{
 };
 use sp_state_machine::{Ext, OverlayedChanges};
 
+thread_local! {
+    /// Set during speculative runs, whose panics (on made-up absent values) are expected.
+    static SPECULATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True inside a speculative run (its runtime log lines are noise).
+pub fn speculating() -> bool {
+    SPECULATING.with(|s| s.get())
+}
+
+/// Install a panic hook that stays quiet for panics inside speculative runs.
+pub fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !SPECULATING.with(|s| s.get()) {
+            default(info);
+        }
+    }));
+}
+
 pub type Changes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
 pub struct Chain {
@@ -33,6 +53,7 @@ impl Chain {
     /// Run `f` with this chain's state as the externalities of the runtime.
     /// Node errors inside the runtime surface as panics in `Ext`; they are returned as `Err`.
     pub fn run<R>(&mut self, f: impl FnOnce() -> R) -> Result<R, String> {
+        let base = self.overlay.transaction_depth();
         let overlay = &mut self.overlay;
         let backend = &self.backend;
         let _ = overlay.enter_runtime();
@@ -41,7 +62,7 @@ impl Chain {
             sp_externalities::set_and_run_with_externalities(&mut ext, f)
         }));
         // A panic can leave runtime transactions open; close them so the overlay stays usable.
-        while self.overlay.transaction_depth() > 0 {
+        while self.overlay.transaction_depth() > base {
             let _ = self.overlay.rollback_transaction();
         }
         let _ = self.overlay.exit_runtime();
@@ -54,6 +75,39 @@ impl Chain {
                 "runtime panicked".to_string()
             }
         })
+    }
+
+    /// Like `run`, but first runs `f` speculatively: reads the cache cannot answer are recorded
+    /// (and treated as absent) instead of fetched one by one, fetched together in batched calls,
+    /// and `f` runs again, until a run needs nothing new (that run's result is kept: it read only
+    /// real values) or `rounds` is used up (then a normal run fetches the rest one by one).
+    /// With a warm cache the first speculative run already reads nothing new: no extra cost.
+    pub fn run_batched<R>(&mut self, rounds: usize, f: impl Fn() -> R) -> Result<R, String> {
+        let can = self.backend.store.borrow().rpc.is_some() && !self.backend.store.borrow().sealed;
+        if can {
+            for _ in 0..rounds {
+                self.backend.store.borrow_mut().speculative = true;
+                self.overlay.start_transaction();
+                SPECULATING.with(|s| s.set(true));
+                let r = self.run(&f);
+                SPECULATING.with(|s| s.set(false));
+                let (misses, faked) = {
+                    let mut st = self.backend.store.borrow_mut();
+                    st.speculative = false;
+                    (st.speculative_misses(), st.take_spec_root_faked())
+                };
+                if misses == (0, 0) && r.is_ok() && !faked {
+                    let _ = self.overlay.commit_transaction();
+                    return r;
+                }
+                let _ = self.overlay.rollback_transaction();
+                if misses == (0, 0) {
+                    break;
+                }
+                self.backend.store.borrow_mut().resolve_speculation()?;
+            }
+        }
+        self.run(f)
     }
 
     /// Top-level changes of the overlay (key, new value or None for a deletion), sorted.

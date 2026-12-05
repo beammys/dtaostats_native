@@ -205,14 +205,73 @@ is shown and a new one starts from the newest block.
    it must equal N's header `state_root`. Equal roots mean the whole post-state is the chain's
    — no write was missed or added.
 
-RESULTS_PLACEHOLDER
+Results on main-network blocks (spec 498), all **PASS**:
+
+| Block | Extrinsics | Keys written (by hooks) | All equal | Events (hooks) | All equal | State root |
+|---|---|---|---|---|---|---|
+| 9,651,613 * | 25 | 4,231 (4,080) | 4,228 | 248 (158) | yes | — |
+| 9,651,661 | 19 | 3,888 (3,737) | 3,888 | 260 (156) | yes | **equal** |
+| 9,651,962 | 20 | 5,281 (5,174) | 5,281 | 227 (162) | yes | **equal** |
+
+\* The first run, before the backend computed storage roots: the only 3 differing keys were
+`Ethereum::CurrentBlock`, `Ethereum::BlockHash` and `System::Digest`, which embed the
+intermediate state root (Frontier stores it in its Ethereum block header). Since the backend
+computes real roots, those are equal too and the final root matches the header.
+
+In every block the hooks wrote the coinbase/epoch storage of all 134 subnets (the
+`subnets_touched_by_hooks` field) and every hook event record (`Phase::Initialization`:
+emissions, epoch payouts, swaps of the chain's own buys, ...) is identical, byte for byte. The
+state-root check is stronger than any per-record comparison: it proves the native run produced
+exactly the chain's post-state.
+
+Block 9,651,962 is recorded in `tests/fixtures/verify-9651962.json.gz` and re-verified offline by
+`cargo test` (0.25 s). Reproduce against any node that has the parent state:
+
+```
+dtaostats-native verify head                 # the finalized head
+dtaostats-native verify 9651960..9651970     # consecutive blocks share the cache: faster
+```
+
+Each run prints one JSON line per block (keys written/equal, differing keys with their storage
+names, event comparison, both roots, timings) and a summary line; the exit code is 1 if any
+block differs.
 
 ## Comparison with dtaostats.io
 
 `tests/fixtures/dtaostats-9651270.{json,csv}` are the live site's files of 2026-12-04, block
 9,651,270. `cargo test` recomputes that block offline (recorded node answers) and checks:
 
-COMPARE_PLACEHOLDER
+| Field | Agreement at block 9,651,270 (132 subnets) |
+|---|---|
+| subnets and their order (ascending price) | identical |
+| `price`, `tao_in`, `alpha_in`, `alpha_out`, `alpha_protocol`, `registered_at` | identical strings in all 132 rows |
+| `low_price`, `eq_price`, `tao_locked`, `liq_price`, `alpha_ratio`, `root_prop`, `trading_price` | equal to ≤ 2·10⁻¹⁵ relative (last float digit) |
+| `alpha_held`, `alpha_burned` | equal to ≤ 8·10⁻¹³ relative: the site sums individual holdings, we read the chain's `TotalAlphaStaked`; they differ by a few rao |
+| percentage columns (`low_price/price%`, `alpha_burned%`, `liq_price/price%`, the four `yield_per_*%`) | identical strings in all 132 rows |
+| `tao_dereg_excess` | 81 identical; the rest within 6·10⁻⁵ relative (the site's input differs slightly; same formula) |
+| `burnpct` / `miner_burn` | 126 of 132 equal; on subnets 12, 43, 44, 57, 93, 120 the site's miner-burn figure is not the chain's `MinerBurned` at that block (it appears to come from a later epoch or another source) |
+| `price_drop_*`, `net_yield_per_4week%`, `est_yield_per_4week%`, `yield_4wpct` | model outputs, see below |
+
+Differences from dtaostats.io, by design:
+
+- **Price drops come from the chain's code.** The site simulates root selling with its own
+  simplified pool model in steps of 20 blocks (`tokenomics.py --step 20`). Here every block of the
+  horizon runs subtensor's hooks: the emission split, the TAO/alpha injection, the chain's own
+  buys with excess TAO (which make prices *rise* on subnets with protocol alpha), moving prices,
+  the root-sell switch (root dividends are recycled when Σ moving prices ≤ 1), epochs, and the
+  balancer pool's swap math and fee for every sale. The numbers therefore differ from the site's
+  — the owners asked for the current live release as the target.
+- `yield_per_*%` keep the site's formula (0.41 × (1 − root_prop) × α emission / staked α) for
+  compatibility; `next.native_yield_per_day` is the validator alpha the chain actually accrues
+  in the next block (it uses each subnet's own emission split, e.g. 0.47 validator share on
+  subnet 72), and `net_yield_per_4week%` / `est_yield_per_4week%` combine the site-formula yield
+  with our forecast price drops as the site does: `(1 + y)·(1 − drop) − 1`.
+- `alpha_out` includes, by default, the site's fixed patch (17,473 α on netuids 1–64, 4,950 on 65,
+  2,003 on 66); `ALPHA_OUT=chain` reports `SubnetAlphaOut` as stored (this also changes
+  `alpha_burned` and `root_prop`).
+- `locked_increase` is measured: Σ `tao_locked` after block N+1's hooks minus before.
+- `dereg`: `"now"` is the chain's own prune candidate (`get_network_to_prune`); the site's other
+  markers are not reproduced.
 
 ## Speed and resources
 
@@ -240,4 +299,20 @@ good files in place.
 
 ## Known limits
 
-LIMITS_PLACEHOLDER
+- **Forecasts are a model.** Besides the scenario's sales nobody transacts: no staking, no
+  weight changes (neurons that set weights in the last day keep their weights and stay active;
+  their `LastUpdate` is refreshed every 360 blocks), no registrations, no governance, no drand
+  pulses (commit-reveal weights are not revealed), timestamps follow the Aura slot. Root sells
+  its dividends as they accrue, every block, like the site's model; on chain, root dividends go
+  to baskets and are sold only when stakers claim.
+- **Run time of the 4-week forecast.** 201,600 blocks through the full runtime per scenario (see
+  Speed); until the first run reaches a horizon its fields are `null` / empty, after that the last
+  complete run is shown and `forecast_block` says where it started.
+- **Node.** Designed for a local full or archive node (`state_getKeysPaged`,
+  `state_queryStorageAt`, `state_getReadProof` must be enabled — they are in `--rpc-methods safe`).
+  `verify` needs the parent block's state: a pruned node keeps only recent blocks. Public
+  endpoints work but rate-limit heavily; the client backs off and retries.
+- **Runtime upgrades.** One binary links one runtime spec. On a spec mismatch the loop leaves
+  the last good files in place and logs what to rebuild.
+- **Child tries.** If a verified block changes child storage (contracts), the root comparison is
+  skipped and reported; all other comparisons still run.

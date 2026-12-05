@@ -94,6 +94,12 @@ pub struct Store {
     used: HashSet<Vec<u8>>,
     /// Covered ranges (by low end) the runtime used.
     used_lo: HashSet<Vec<u8>>,
+    /// Speculative run: misses are recorded (and answered "absent") instead of fetched, so a
+    /// whole block's reads can be fetched in a few batched rounds (see `Chain::run_batched`).
+    pub speculative: bool,
+    spec_keys: BTreeSet<Vec<u8>>,
+    spec_pages: Vec<(Vec<u8>, Vec<u8>, u32)>,
+    spec_root_faked: bool,
     /// Storage-map prefixes already listed once.
     probed: HashSet<Vec<u8>>,
     /// Per large map: (sub-range listings, keys they found).
@@ -162,6 +168,12 @@ impl Store {
         }
         if let Some(v) = self.remote.get(k) {
             return Ok(v.clone());
+        }
+        if self.speculative {
+            if self.unvalued.contains(k) || !self.known_absent(k) {
+                self.spec_keys.insert(k.to_vec());
+            }
+            return Ok(None);
         }
         if self.unvalued.contains(k) && !minimal() {
             // Fetch this key and the next known keys whose values we do not have: an iteration
@@ -296,6 +308,10 @@ impl Store {
         for _ in 0..1_000_000 {
             let Some(hi) = self.covering_after(&k) else {
                 let p = page_prefix(&k);
+                if self.speculative {
+                    self.spec_pages.push((p, k, PAGE_KEYS));
+                    return Ok(None);
+                }
                 self.fetch_page(&p, &k)?;
                 continue;
             };
@@ -320,6 +336,10 @@ impl Store {
                     }
                     // The next key lies beyond this prefix: ask for exactly one key, anywhere.
                     if self.covering_after(&e).is_none() {
+                        if self.speculative {
+                            self.spec_pages.push((Vec::new(), e, 1));
+                            return Ok(None);
+                        }
                         self.fetch_page_n(&[], &e, 1)?;
                     }
                     k = e;
@@ -415,6 +435,43 @@ impl Store {
         }
     }
 
+    /// Misses recorded by a speculative run: (keys, pages).
+    pub fn speculative_misses(&self) -> (usize, usize) {
+        (self.spec_keys.len(), self.spec_pages.len())
+    }
+
+    /// The speculative run asked for a storage root (answered with a placeholder).
+    pub fn take_spec_root_faked(&mut self) -> bool {
+        std::mem::take(&mut self.spec_root_faked)
+    }
+
+    /// Fetch what a speculative run missed, in batched calls.
+    pub fn resolve_speculation(&mut self) -> Result<(), String> {
+        let rpc = self.rpc()?.clone();
+        let mut pages = std::mem::take(&mut self.spec_pages);
+        pages.sort();
+        pages.dedup();
+        if !pages.is_empty() {
+            let reqs: Vec<(Vec<u8>, u32, Vec<u8>)> = pages.iter().map(|(p, st, n)| (p.clone(), *n, st.clone())).collect();
+            let answers = rpc.keys_paged_many(&reqs, self.at)?;
+            self.counters.pages += pages.len() as u64;
+            for ((p, st, n), keys) in pages.into_iter().zip(answers) {
+                self.add_page(&p, &st, keys, n);
+                self.read_pages.push((p, st, n));
+            }
+        }
+        let keys: Vec<Vec<u8>> =
+            std::mem::take(&mut self.spec_keys).into_iter().filter(|k| !self.remote.contains_key(k)).collect();
+        if !keys.is_empty() {
+            let vals = rpc.storage_many(&keys, self.at, KEYS_PER_CALL)?;
+            self.counters.values += keys.len() as u64;
+            for (k, v) in keys.into_iter().zip(vals) {
+                self.remember_value(k, v);
+            }
+        }
+        Ok(())
+    }
+
     /// Trie root of the state at `at` with `delta` applied, from read proofs of the changed keys
     /// (plus the neighbours a deletion needs when a branch node collapses).
     pub fn trie_root(&mut self, delta: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<H256, String> {
@@ -445,28 +502,32 @@ impl Store {
         };
         fetch(&want, self)?;
         let all_deleted: Vec<Vec<u8>> = delta.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect();
-        for attempt in 0..6usize {
+        for _ in 0..200 {
             let proof = StorageProof::new(self.proof_nodes.iter().cloned());
             let mut db = proof.into_memory_db::<BlakeTwo256>();
             let d: Vec<(&[u8], Option<&[u8]>)> = delta.iter().map(|(k, v)| (k.as_slice(), v.as_deref())).collect();
             match sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(&mut db, parent_root, d, None, None) {
                 Ok(root) => return Ok(root),
                 Err(e) => {
-                    if attempt == 5 || all_deleted.is_empty() {
+                    // A node the proofs did not contain (a branch collapsing after a deletion
+                    // needs its remaining child). Find its position in the trie and ask for a
+                    // read proof of a key through it: that proof contains the node.
+                    let trie_db::TrieError::IncompleteDatabase(missing) = *e else {
                         return Err(format!("state root not computable from read proofs: {e:?}"));
+                    };
+                    let Some(path) = find_node_path(&self.proof_nodes, parent_root, missing) else {
+                        return Err(format!("state root: node {missing:?} not reachable in the proofs"));
+                    };
+                    let mut key = Vec::with_capacity(path.len() / 2 + 1);
+                    for pair in path.chunks(2) {
+                        key.push((pair[0] << 4) | pair.get(1).copied().unwrap_or(0));
                     }
-                    // Add the key just before each deleted key, found by listing ever shorter
-                    // prefixes of it.
-                    let mut more = Vec::new();
-                    for dk in &all_deleted {
-                        let cut = dk.len().saturating_sub(4 + attempt * 6).max(dk.len().min(16));
-                        let prefix = dk[..cut].to_vec();
-                        let keys = rpc.keys_paged(&prefix, 1000, &prefix, self.at)?;
-                        if let Some(p) = keys.into_iter().filter(|k| k < dk).last() {
-                            more.push(p);
-                        }
+                    let _ = all_deleted.len();
+                    let before = self.proof_nodes.len();
+                    fetch(&[key], self)?;
+                    if self.proof_nodes.len() == before {
+                        return Err(format!("state root: no proof for node {missing:?}"));
                     }
-                    fetch(&more, self)?;
                 }
             }
         }
@@ -527,6 +588,47 @@ impl Hi {
             (Hi::Excl(a), Hi::Incl(b)) => b < a,
         }
     }
+}
+
+/// Nibble path from `root` to the node with hash `target`, walking the decoded proof nodes.
+fn find_node_path(nodes: &HashSet<Vec<u8>>, root: H256, target: H256) -> Option<Vec<u8>> {
+    use trie_db::node::{Node, NodeHandle};
+    use trie_db::NodeCodec as _;
+    let by_hash: HashMap<H256, &Vec<u8>> = nodes.iter().map(|n| (H256::from(sp_core::blake2_256(n)), n)).collect();
+    let mut queue: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> = std::collections::VecDeque::new();
+    queue.push_back((by_hash.get(&root)?.to_vec(), Vec::new()));
+    while let Some((data, path)) = queue.pop_front() {
+        let Ok(node) = sp_trie::NodeCodec::<BlakeTwo256>::decode(&data) else { continue };
+        let mut base = path.clone();
+        let children = match node {
+            Node::NibbledBranch(partial, children, _) => {
+                for i in 0..partial.len() {
+                    base.push(partial.at(i));
+                }
+                children
+            }
+            Node::Branch(children, _) => children,
+            _ => continue,
+        };
+        for (i, c) in children.iter().enumerate() {
+            let mut p = base.clone();
+            p.push(i as u8);
+            match c {
+                Some(NodeHandle::Hash(h)) => {
+                    let h = H256::from_slice(h);
+                    if h == target {
+                        return Some(p);
+                    }
+                    if let Some(d) = by_hash.get(&h) {
+                        queue.push_back((d.to_vec(), p));
+                    }
+                }
+                Some(NodeHandle::Inline(d)) => queue.push_back((d.to_vec(), p)),
+                None => {}
+            }
+        }
+    }
+    None
 }
 
 /// FETCH=minimal: fetch exactly the keys the runtime reads (no map listing, no read-ahead).
@@ -694,6 +796,11 @@ impl Backend<BlakeTwo256> for RemoteBackend {
     ) -> (H256, BackendTransaction<BlakeTwo256>) {
         let mut st = self.store.borrow_mut();
         if st.root_of_at.is_none() || !st.local.is_empty() {
+            return (H256::zero(), Default::default());
+        }
+        if st.speculative {
+            // No proofs in a speculative run: the run cannot be kept (see `speculative_misses`).
+            st.spec_root_faked = true;
             return (H256::zero(), Default::default());
         }
         let delta: Vec<(Vec<u8>, Option<Vec<u8>>)> =

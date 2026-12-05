@@ -30,6 +30,7 @@ sp-runtime = { workspace = true, features = ["std"] }
 sp-storage = { workspace = true, features = ["std"] }
 sp-externalities = { workspace = true, features = ["std"] }
 sp-trie = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+trie-db = "0.30"
 sp-state-machine = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 frame-metadata = { workspace = true, features = ["std", "current"] }
 merkleized-metadata = "0.5.1"
