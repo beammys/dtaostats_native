@@ -24,6 +24,8 @@ use std::ops::Bound;
 
 /// Keys per `state_getKeysPaged` page.
 pub const PAGE_KEYS: u32 = 1000;
+/// Keys listed when a speculative run first misses in a storage map.
+pub const PROBE_KEYS: u32 = 128;
 /// Keys per `state_queryStorageAt` call.
 pub const KEYS_PER_CALL: usize = 1000;
 /// Keys whose values are fetched together when one key of a fetched page misses.
@@ -179,7 +181,8 @@ impl Store {
                     let p = k[..32].to_vec();
                     if !self.probed.contains(&p) && !self.spec_probe.contains(&p) {
                         self.spec_probe.insert(p.clone());
-                        self.spec_pages.push((p.clone(), p, PAGE_KEYS));
+                        // A short page: enough to cover a small map, cheap for a large one.
+                        self.spec_pages.push((p.clone(), p, PROBE_KEYS));
                     }
                 }
             }
