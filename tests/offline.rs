@@ -38,6 +38,8 @@ fn stats_match_dtaostats_io() {
     let st = bin()
         .env("RPC_REPLAY", fixtures().join("block-9651270.json.gz"))
         .env("FORECAST", "off")
+        .env("NEXT_BLOCK", "off")
+        .env("FETCH", "normal")
         .env("OUT_DIR", &out)
         .args(["once", "9651270"])
         .status()

@@ -124,11 +124,15 @@ pub fn compute_block(
         let st = chain.backend.store.borrow().clone();
         fc.start(cfg, &st, n, hash);
     }
-    let next: Option<NextBlock> = match forecast::next_block(&mut chain, n, hash) {
-        Ok(nb) => Some(nb),
-        Err(e) => {
-            log::warn!("block #{n}: next-block run failed: {e}");
-            None
+    let next: Option<NextBlock> = if !cfg.next_block {
+        None
+    } else {
+        match forecast::next_block(&mut chain, n, hash) {
+            Ok(nb) => Some(nb),
+            Err(e) => {
+                log::warn!("block #{n}: next-block run failed: {e}");
+                None
+            }
         }
     };
     let exec_s = t1.elapsed().as_secs_f64();
