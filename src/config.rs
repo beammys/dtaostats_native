@@ -16,6 +16,8 @@ pub struct Config {
     pub verify_root: bool,
     /// Start a new forecast at most every this many blocks.
     pub forecast_every: u32,
+    /// Run block N+1's hooks for the next-block flows.
+    pub next_block: bool,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -70,6 +72,7 @@ impl Config {
             catchup_max: num("CATCHUP_MAX", 50)? as u32,
             poll_ms: num("POLL_MS", 1000)?,
             verify_root: env("VERIFY_ROOT").as_deref() != Some("off"),
+            next_block: env("NEXT_BLOCK").as_deref() != Some("off"),
         })
     }
 
