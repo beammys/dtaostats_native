@@ -11,9 +11,8 @@ one forecast thread, a new forecast at most every 150 blocks (30 minutes), and a
 of the last 600 block files. A 1-week forecast costs 1/4 of a 4-week one and there is one
 scenario instead of two, so forecasts use about 1/8 of the CPU of the full build and are fresh
 within minutes; the price is that the 4-week columns (`price_drop_four_weeks%`,
-`net_yield_per_4week%`, `est_yield_per_4week%`, `yield_4wpct`) stay empty unless you add 28 to
-`HORIZON_DAYS` (and `est_yield_per_4week%` / `yield_4wpct` always, they need the miners-sell
-scenario).
+`net_yield_per_4week%`) stay empty unless you add 28 to `HORIZON_DAYS`, and
+`est_yield_per_4week%` / `yield_4wpct` always do (they need the miners-sell scenario).
 
 ```
 docker compose up -d        # builds against subtensor v498 and follows ws://host.docker.internal:9944
@@ -204,7 +203,8 @@ the price EMA evolve as the chain's code makes them evolve. Scenario (selling th
 runtime's own pool swap, with its fee, in the block the alpha accrues):
 
 - `root`: root stakers sell the alpha dividends root accrues (`PendingRootAlphaDivs`) — the site's
-  "price drop due to root selling";
+  "price drop due to root selling".
+
 One forecast thread on its own node connection. While the first run is in progress, each horizon
 is published as soon as it is reached; afterwards the last complete run is shown, and a new one
 starts from the newest block once the previous one is done and at least `FORECAST_EVERY` blocks
