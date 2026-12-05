@@ -260,6 +260,8 @@ Results on main-network blocks (spec 498), all **PASS** (`verify` against the pu
 | 9,652,321 | 15 | 5,202 (5,123) | all | 227 (177) | all | **equal** |
 | 9,652,322 | 11 | 5,225 (5,167) | all | 205 (163) | all | **equal** |
 | 9,652,574 | 6 | 2,997 (2,954) | all | 176 (154) | all | **equal** |
+| 9,653,206 | 6 | 4,113 (4,077) | all | 173 (159) | all | **equal** |
+| 9,653,245 | 9 | 3,015 (2,957) | all | 197 (155) | all | **equal** |
 
 In every block the hooks wrote the coinbase/epoch storage of all 134 subnets
 (`subnets_touched_by_hooks`), and every hook event record (`Phase::Initialization`: emissions,
@@ -271,7 +273,7 @@ produced exactly the chain's post-state, with no write missed or added.
 keys — `Ethereum::CurrentBlock`, `Ethereum::BlockHash`, `System::Digest` — because Frontier
 stores the intermediate state root in its Ethereum block header. With real roots they match.)
 
-Block 9,652,574 is recorded in `tests/fixtures/verify-9652574.json.gz` and re-verified offline by
+Block 9,653,245 is recorded in `tests/fixtures/verify-9653245.json.gz` and re-verified offline by
 `cargo test` (0.2 s). Reproduce against any node that has the parent state:
 
 ```
