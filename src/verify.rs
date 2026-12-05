@@ -105,7 +105,7 @@ pub fn verify_block(
     let mut chain = Chain::new(store);
     let exec_header = sim::exec_header(number, parent, sim::pre_digest(&header));
     // Phase 1: hooks.
-    chain.run(|| Executive::initialize_block(&exec_header))?;
+    chain.run_batched(8, || Executive::initialize_block(&exec_header))?;
     let hook_changes = chain.changes();
     rep.keys_written_by_hooks = hook_changes.len();
     let st_prefix = sp_core::twox_128(b"SubtensorModule");
@@ -117,9 +117,9 @@ pub fn verify_block(
     }
     rep.subnets_touched_by_hooks = touched.len();
     // Phase 2 and 3: extrinsics and finalization.
-    let results = chain.run(|| {
+    let results = chain.run_batched(8, || {
         let mut out = Vec::new();
-        for x in uxts {
+        for x in uxts.iter().cloned() {
             out.push(Executive::apply_extrinsic(x));
         }
         let h = Executive::finalize_block();

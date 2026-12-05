@@ -111,7 +111,7 @@ fn accrual(before: u64, after: u64, epoch: bool, last: u64) -> u64 {
 /// Run block N+1's hooks on the state of N (the chain's `parent_hash` is N's hash).
 pub fn next_block(chain: &mut Chain, n: u32, hash_n: H256) -> Result<NextBlock, String> {
     let t = std::time::Instant::now();
-    let out = chain.run(|| {
+    let out = chain.run_batched(8, || {
         let slot = sim::current_slot() + 1;
         let subnets = netuids();
         let before: Vec<(NetUid, Snap)> = subnets.iter().map(|n| (*n, snap(*n))).collect();
@@ -261,7 +261,7 @@ pub fn forecast(
     let t0 = std::time::Instant::now();
     let mut chain = Chain::new(store);
     let mut res = ForecastResult { scenario: sc.label(), from_block: n, ..Default::default() };
-    let start = chain.run(|| {
+    let start = chain.run_batched(8, || {
         // Neurons that set weights in the last day keep doing so (with the same weights): their
         // `LastUpdate` is refreshed every tempo, so the activity cutoff does not silence the
         // epochs over a long horizon. Nobody else becomes active.
@@ -287,7 +287,9 @@ pub fn forecast(
     for i in 1..=max {
         slot += 1;
         let number = n + i;
-        let (header, sold, errs, vacc) = chain.run(|| -> Result<_, String> {
+        let la = &last_acc;
+        let (header, sold, errs, vacc, upd) = chain.run_batched(8, || -> Result<_, String> {
+            let mut upd: Vec<(u16, (u64, u64, u64, u64))> = Vec::new();
             let subnets = netuids();
             let before: Vec<(NetUid, Snap)> = subnets.iter().map(|x| (*x, snap(*x))).collect();
             let header = sim::empty_block(number, parent, slot)?;
@@ -299,13 +301,13 @@ pub fn forecast(
                     let a = snap(net);
                     let epoch = st::LastEpochBlock::<Runtime>::get(net) == number as u64;
                     let key = u16::from(net);
-                    let last = last_acc.get(&key).copied().unwrap_or((0, 0, 0, 0));
+                    let last = la.get(&key).copied().unwrap_or((0, 0, 0, 0));
                     let acc_r = accrual(b.pr, a.pr, epoch, last.0);
                     let acc_s = accrual(b.ps, a.ps, epoch, last.1);
                     let acc_v = accrual(b.pv, a.pv, epoch, last.2);
                     let acc_o = accrual(b.po, a.po, epoch, last.3);
                     if !epoch {
-                        last_acc.insert(key, (acc_r, acc_s, acc_v, acc_o));
+                        upd.push((key, (acc_r, acc_s, acc_v, acc_o)));
                     }
                     vacc.push((key, acc_v));
                     if !sc.sells() {
@@ -332,8 +334,9 @@ pub fn forecast(
                     }
                 }
             }
-            Ok((header, sold, errs, vacc))
+            Ok((header, sold, errs, vacc, upd))
         })??;
+        last_acc.extend(upd);
         for (k, a) in vacc {
             *val_alpha.entry(k).or_default() += a;
         }
