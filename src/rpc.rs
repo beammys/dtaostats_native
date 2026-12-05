@@ -93,10 +93,13 @@ impl Rpc {
         let text = body.to_string();
         if let Some(r) = replay() {
             self.stats.posts.fetch_add(1, Ordering::Relaxed);
-            return match r.get(&text) {
-                Some(s) => serde_json::from_str(s).map_err(|e| format!("bad recorded JSON: {e}")),
-                None => Err(format!("offline: request not in the recording: {}", text.chars().take(160).collect::<String>())),
-            };
+            if let Some(s) = r.get(&text) {
+                return serde_json::from_str(s).map_err(|e| format!("bad recorded JSON: {e}"));
+            }
+            if let Some(v) = replay_by_key(body) {
+                return Ok(v);
+            }
+            return Err(format!("offline: request not in the recording: {}", text.chars().take(160).collect::<String>()));
         }
         let res = self.post_live(&text);
         if let (Ok(v), Some(rec)) = (&res, RECORDER.get()) {
@@ -126,9 +129,6 @@ impl Rpc {
                         }
                         self.stats.posts.fetch_add(1, Ordering::Relaxed);
                         self.stats.bytes_in.fetch_add(s.len() as u64, Ordering::Relaxed);
-                        self.stats
-                            .micros
-                            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                         return serde_json::from_str(&s).map_err(|e| format!("bad JSON from node: {e}"));
                     }
                     Err(e) => {
@@ -150,9 +150,6 @@ impl Rpc {
                         }
                         self.stats.posts.fetch_add(1, Ordering::Relaxed);
                         self.stats.bytes_in.fetch_add(s.len() as u64, Ordering::Relaxed);
-                        self.stats
-                            .micros
-                            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
                         return serde_json::from_str(&s).map_err(|e| format!("bad JSON from node: {e}"));
                     }
                     Err(e) => last_err = format!("reading answer: {e}"),
@@ -222,6 +219,14 @@ impl Rpc {
     /// public endpoints: JSON-RPC error -32004/-32005/-32029, or a batch-level error) is asked
     /// again after the delay it suggests, with backoff.
     fn batch_once(&self, chunk: &[(&str, Value)], single: bool) -> Result<Vec<Value>> {
+        // Time waiting for the node, retries and back-off included.
+        let t0 = std::time::Instant::now();
+        let r = self.batch_once_inner(chunk, single);
+        self.stats.micros.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        r
+    }
+
+    fn batch_once_inner(&self, chunk: &[(&str, Value)], single: bool) -> Result<Vec<Value>> {
         let mut delay_ms = 250u64;
         let mut attempt = 0;
         loop {
@@ -288,8 +293,8 @@ impl Rpc {
                         // Batch too large for this node: split it.
                         if chunk.len() > 1 {
                             let mid = chunk.len() / 2;
-                            let mut a = self.batch_once(&chunk[..mid], mid == 1)?;
-                            a.extend(self.batch_once(&chunk[mid..], chunk.len() - mid == 1)?);
+                            let mut a = self.batch_once_inner(&chunk[..mid], mid == 1)?;
+                            a.extend(self.batch_once_inner(&chunk[mid..], chunk.len() - mid == 1)?);
                             return Ok(a);
                         }
                     }
@@ -433,6 +438,101 @@ fn replay() -> Option<&'static std::collections::HashMap<String, String>> {
             }
         })
         .as_ref()
+}
+
+/// Values of every key in the recording's `state_queryStorageAt` answers (any block).
+static REPLAY_KEYS: std::sync::OnceLock<std::collections::BTreeSet<String>> = std::sync::OnceLock::new();
+static REPLAY_VALUES: std::sync::OnceLock<std::collections::HashMap<String, Value>> = std::sync::OnceLock::new();
+
+/// Answer a `state_queryStorageAt` request (single or batched) from recorded values of its keys,
+/// when the exact request was not recorded (requests are batched differently).
+fn replay_by_key(body: &Value) -> Option<Value> {
+    let values = REPLAY_VALUES.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for resp in replay().map(|r| r.values()).into_iter().flatten() {
+            let Ok(v) = serde_json::from_str::<Value>(resp) else { continue };
+            let items = match v {
+                Value::Array(a) => a,
+                o => vec![o],
+            };
+            for it in items {
+                if let Some(sets) = it.get("result").and_then(|r| r.as_array()) {
+                    for set in sets {
+                        for ch in set.get("changes").and_then(|c| c.as_array()).into_iter().flatten() {
+                            if let Some(k) = ch.get(0).and_then(|k| k.as_str()) {
+                                m.insert(k.to_string(), ch.get(1).cloned().unwrap_or(Value::Null));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        m
+    });
+    let keyset = REPLAY_KEYS.get_or_init(|| {
+        let mut set = std::collections::BTreeSet::new();
+        for (k, v) in values.iter() {
+            if !v.is_null() {
+                set.insert(k.clone());
+            }
+        }
+        for resp in replay().map(|r| r.values()).into_iter().flatten() {
+            let Ok(v) = serde_json::from_str::<Value>(resp) else { continue };
+            let items = match v {
+                Value::Array(a) => a,
+                o => vec![o],
+            };
+            for it in items {
+                if let Some(ks) = it.get("result").and_then(|r| r.as_array()) {
+                    for k in ks {
+                        if let Some(k) = k.as_str() {
+                            set.insert(k.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        set
+    });
+    let answer = |req: &Value| -> Option<Value> {
+        let method = req.get("method")?.as_str()?;
+        if method == "state_getKeysPaged" && std::env::var_os("REPLAY_LOOSE").is_some() {
+            // Only for development replays (`bench`): pages from every key seen in the recording.
+            let p = req.get("params")?;
+            let prefix = p.get(0)?.as_str()?;
+            let count = p.get(1)?.as_u64()? as usize;
+            let start = p.get(2)?.as_str()?.to_string();
+            let keys: Vec<Value> = keyset
+                .range::<String, _>((std::ops::Bound::Excluded(&start), std::ops::Bound::Unbounded))
+                .take_while(|k| k.starts_with(prefix) || prefix.len() <= 2)
+                .take(count)
+                .map(|k| json!(k))
+                .collect();
+            return Some(json!({"jsonrpc":"2.0","id":req.get("id").cloned().unwrap_or(json!(0)),"result":keys}));
+        }
+        if method != "state_queryStorageAt" {
+            return None;
+        }
+        let p = req.get("params")?;
+        let keys = p.get(0)?.as_array()?;
+        let block = p.get(1).cloned().unwrap_or(Value::Null);
+        let mut changes = Vec::new();
+        for k in keys {
+            let k = k.as_str()?;
+            let v = match values.get(k) {
+                Some(v) => v.clone(),
+                // Development replays only: keys never recorded are taken as absent.
+                None if std::env::var_os("REPLAY_LOOSE").is_some() => Value::Null,
+                None => return None,
+            };
+            changes.push(json!([k, v]));
+        }
+        Some(json!({"jsonrpc":"2.0","id":req.get("id").cloned().unwrap_or(json!(0)),"result":[{"block":block,"changes":changes}]}))
+    };
+    match body {
+        Value::Array(reqs) => Some(Value::Array(reqs.iter().map(answer).collect::<Option<Vec<_>>>()?)),
+        r => answer(r),
+    }
 }
 
 /// Start recording every node answer (RPC_RECORD=<file.json.gz>); `save_recording` writes it.

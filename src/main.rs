@@ -57,6 +57,7 @@ fn main() {
             args.get(2).and_then(|b| b.parse().ok()).unwrap_or(7200),
             args.get(3).and_then(|b| b.parse().ok()),
         ),
+        "bench" => run::bench(&cfg, args.get(2).and_then(|b| b.parse().ok()).unwrap_or(0)),
         "dump" => dump(&cfg, args.get(2).and_then(|b| b.parse().ok())),
         "health" => run::health(&cfg, args.get(2).and_then(|b| b.parse().ok()).unwrap_or(120)),
         "metadata-hash" => match metahash::compute() {
