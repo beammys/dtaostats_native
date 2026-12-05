@@ -14,6 +14,42 @@ pub struct Config {
     pub catchup_max: u32,
     pub poll_ms: u64,
     pub verify_root: bool,
+    /// Forecast scenarios, in order (all run in parallel).
+    pub scenarios: Vec<crate::forecast::Scenario>,
+    /// Write a CSV per block next to the per-block JSON.
+    pub archive_csv: bool,
+}
+
+/// `hold`, `root`, `root+miners`, `root+miners+validators+owner`, ...: who sells; how much of
+/// what they accrue comes from ROOT_SELL / MINER_SELL / VALIDATOR_SELL / OWNER_SELL.
+fn parse_scenarios(spec: &str, f: [f64; 4], keep_active: bool) -> Result<Vec<crate::forecast::Scenario>, String> {
+    let mut out = Vec::new();
+    for label in spec.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+        let mut sc = crate::forecast::Scenario {
+            label: label.to_string(),
+            root: 0.0,
+            miners: 0.0,
+            validators: 0.0,
+            owner: 0.0,
+            keep_active,
+        };
+        if label != "hold" {
+            for part in label.split('+') {
+                match part {
+                    "root" => sc.root = f[0],
+                    "miners" => sc.miners = f[1],
+                    "validators" => sc.validators = f[2],
+                    "owner" => sc.owner = f[3],
+                    o => return Err(format!("SCENARIOS={spec}: unknown seller {o} (root, miners, validators, owner, or hold)")),
+                }
+            }
+        }
+        out.push(sc);
+    }
+    if out.is_empty() {
+        return Err(format!("SCENARIOS={spec}: no scenario"));
+    }
+    Ok(out)
 }
 
 fn env(name: &str) -> Option<String> {
@@ -57,13 +93,28 @@ impl Config {
                 Some(v) => v.parse().map_err(|_| format!("{name}={v}: not a whole number")),
             }
         };
+        let frac = |name: &str| -> Result<f64, String> {
+            match env(name) {
+                None => Ok(1.0),
+                Some(v) => match v.parse::<f64>() {
+                    Ok(x) if (0.0..=1.0).contains(&x) => Ok(x),
+                    _ => Err(format!("{name}={v}: a fraction from 0 to 1")),
+                },
+            }
+        };
+        let fr = [frac("ROOT_SELL")?, frac("MINER_SELL")?, frac("VALIDATOR_SELL")?, frac("OWNER_SELL")?];
+        let keep_active = env("KEEP_ACTIVE").as_deref() != Some("off");
+        let scenarios =
+            parse_scenarios(&env("SCENARIOS").unwrap_or_else(|| "hold,root,root+miners".into()), fr, keep_active)?;
         Ok(Config {
+            scenarios,
+            archive_csv: env("ARCHIVE_CSV").as_deref() != Some("off"),
             node_url: env("NODE_URL").unwrap_or_else(|| "ws://127.0.0.1:9944".into()),
             out_dir: PathBuf::from(env("OUT_DIR").unwrap_or_else(|| "./data".into())),
             horizon_days,
             alpha_out,
             forecast,
-            keep_blocks: num("KEEP_BLOCKS", 7200)?,
+            keep_blocks: num("KEEP_BLOCKS", 0)?,
             catchup_max: num("CATCHUP_MAX", 50)? as u32,
             poll_ms: num("POLL_MS", 1000)?,
             verify_root: env("VERIFY_ROOT").as_deref() != Some("off"),

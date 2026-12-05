@@ -85,9 +85,6 @@ impl Rpc {
         }
     }
 
-    pub fn url(&self) -> &str {
-        &self.url
-    }
 
     fn post(&self, body: &Value) -> Result<Value> {
         let text = body.to_string();

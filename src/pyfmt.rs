@@ -49,10 +49,6 @@ pub fn f4(x: f64) -> String {
     s
 }
 
-/// A JSON number as Python's `json.dumps` writes a float.
-pub fn json_num(x: f64) -> String {
-    repr(x)
-}
 
 #[cfg(test)]
 mod tests {

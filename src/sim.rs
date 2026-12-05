@@ -126,6 +126,3 @@ pub fn current_slot() -> u64 {
     *pallet_aura::CurrentSlot::<Runtime>::get()
 }
 
-pub fn block_number() -> u32 {
-    frame_system::Pallet::<Runtime>::block_number()
-}

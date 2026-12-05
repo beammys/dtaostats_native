@@ -2,7 +2,7 @@
 
 use crate::backend::Store;
 use crate::config::Config;
-use crate::forecast::{self, ForecastResult, NextBlock, Scenario};
+use crate::forecast::{self, ForecastResult, NextBlock};
 use crate::rpc::Rpc;
 use crate::sim::Chain;
 use crate::{state, stats};
@@ -11,9 +11,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const ROOT_SELLS: Scenario = Scenario { root_sells: true, miners_sell: false, validators_sell: false, sell_fraction: 1.0, keep_active: true };
-pub const ROOT_AND_MINERS_SELL: Scenario =
-    Scenario { root_sells: true, miners_sell: true, validators_sell: false, sell_fraction: 1.0, keep_active: true };
 
 /// The latest complete forecast per scenario, and the one being computed.
 #[derive(Default)]
@@ -28,16 +25,23 @@ impl Slot {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Forecasts {
-    slots: Arc<Mutex<[Slot; 2]>>,
+    slots: Arc<Mutex<Vec<Slot>>>,
     running: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Forecasts {
-    fn get(&self) -> (Option<ForecastResult>, Option<ForecastResult>) {
-        let s = self.slots.lock().expect("forecast lock");
-        (s[0].shown(), s[1].shown())
+    pub fn new(n: usize) -> Self {
+        Forecasts {
+            slots: Arc::new(Mutex::new((0..n).map(|_| Slot::default()).collect())),
+            running: Default::default(),
+        }
+    }
+
+    /// The shown result of each scenario, in config order.
+    fn get(&self) -> Vec<Option<ForecastResult>> {
+        self.slots.lock().expect("forecast lock").iter().map(|s| s.shown()).collect()
     }
 
     fn busy(&self) -> bool {
@@ -47,7 +51,7 @@ impl Forecasts {
     /// Start both scenarios from `store` (block `n`) on their own threads and node connections.
     fn start(&self, cfg: &Config, store: &Store, n: u32, hash: H256) {
         let horizons: Vec<u32> = cfg.horizon_days.iter().map(|d| d * 7200).collect();
-        for (i, sc) in [ROOT_SELLS, ROOT_AND_MINERS_SELL].into_iter().enumerate() {
+        for (i, sc) in cfg.scenarios.iter().cloned().enumerate() {
             let mut st = store.clone();
             st.rpc = Some(cfg.rpc());
             st.root_of_at = None;
@@ -56,10 +60,11 @@ impl Forecasts {
             let hz = horizons.clone();
             running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::Builder::new()
-                .name(format!("forecast-{}", sc.label()))
+                .name(format!("forecast-{i}"))
                 .stack_size(64 << 20)
                 .spawn(move || {
                     let s2 = slots.clone();
+                    let label = sc.label();
                     let r = forecast::forecast(st, n, hash, &hz, sc, |p| {
                         let mut g = s2.lock().expect("forecast lock");
                         g[i].partial = Some(p.clone());
@@ -78,7 +83,7 @@ impl Forecasts {
                             g[i].complete = Some(r);
                             g[i].partial = None;
                         }
-                        Err(e) => log::error!("forecast {} from #{n} failed: {e}", sc.label()),
+                        Err(e) => log::error!("forecast {label} from #{n} failed: {e}"),
                     }
                     running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 })
@@ -90,6 +95,8 @@ impl Forecasts {
 pub struct BlockOut {
     pub json: String,
     pub csv: String,
+    /// Daily price and yield paths of the shown forecasts (forecast.json).
+    pub paths: String,
     pub subnets: usize,
     pub prefetch_s: f64,
     pub exec_s: f64,
@@ -133,9 +140,12 @@ pub fn compute_block(
     };
     let exec_s = t1.elapsed().as_secs_f64();
     let settings = cfg.settings();
-    let (f_root, f_miners) = fc.get();
+    let fcs = fc.get();
+    let labelled: Vec<(String, Option<&ForecastResult>)> =
+        cfg.scenarios.iter().zip(fcs.iter()).map(|(s, f)| (s.label(), f.as_ref())).collect();
+    let f_root = fcs.iter().flatten().next().cloned();
     let marks = stats::dereg_marks(&raw, raw.prune_candidate, raw.network_immunity_period);
-    let rows = stats::rows(&raw, &settings, f_root.as_ref(), f_miners.as_ref(), &marks);
+    let rows = stats::rows(&raw, &settings, &labelled, &marks);
     let totals = stats::totals(&raw, &rows, next.as_ref());
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let hash_s = crate::rpc::hex_h256(&hash);
@@ -145,7 +155,7 @@ pub fn compute_block(
         "block_timestamp_ms": raw.timestamp_ms,
         "alpha_out": format!("{:?}", cfg.alpha_out).to_lowercase(),
         "root_sell_flag_next": next.as_ref().map(|x| x.root_sell_flag),
-        "forecast_scenarios": {"price_drop.root": ROOT_SELLS.label(), "price_drop.root_miners": ROOT_AND_MINERS_SELL.label()},
+        "forecast_scenarios": cfg.scenarios,
         "forecast_horizons_reached": f_root.as_ref().map(|f| f.points.iter().map(|p| p.blocks).collect::<Vec<_>>()),
         "forecast_run_s": f_root.as_ref().map(|f| f.run_s),
     });
@@ -157,13 +167,16 @@ pub fn compute_block(
         forecast_from: f_root.as_ref().map(|f| f.from_block),
         extra: meta,
     };
-    let json = stats::json(&rows, &totals, next.as_ref(), &settings, &m);
-    let csv = stats::csv(&rows, next.as_ref(), &settings);
+    let labels: Vec<String> = cfg.scenarios.iter().map(|s| s.label()).collect();
+    let json = stats::json(&rows, &totals, next.as_ref(), &settings, &labels, &m);
+    let csv = stats::csv(&rows, next.as_ref(), &settings, &labels);
+    let paths = stats::forecast_paths(&labelled);
     let store = std::mem::take(&mut *chain.backend.store.borrow_mut());
     Ok((
         BlockOut {
             json,
             csv,
+            paths,
             subnets: rows.len(),
             prefetch_s,
             exec_s,
@@ -183,12 +196,18 @@ pub fn write_files(cfg: &Config, n: u32, out: &BlockOut) -> std::io::Result<()> 
     let dir = &cfg.out_dir;
     std::fs::create_dir_all(dir.join("blocks"))?;
     write_atomic(&dir.join("blocks").join(format!("dtaostats-{n}.json")), &out.json)?;
+    if cfg.archive_csv {
+        write_atomic(&dir.join("blocks").join(format!("dtaostats-{n}.csv")), &out.csv)?;
+    }
+    write_atomic(&dir.join("forecast.json"), &out.paths)?;
     // The CSV first, so a reader that sees a new JSON also finds its CSV.
     write_atomic(&dir.join("dtaostats.csv"), &out.csv)?;
     write_atomic(&dir.join("dtaostats.json"), &out.json)?;
     if cfg.keep_blocks > 0 && n as u64 > cfg.keep_blocks {
-        let old = dir.join("blocks").join(format!("dtaostats-{}.json", n as u64 - cfg.keep_blocks));
-        let _ = std::fs::remove_file(old);
+        for ext in ["json", "csv"] {
+            let old = dir.join("blocks").join(format!("dtaostats-{}.{ext}", n as u64 - cfg.keep_blocks));
+            let _ = std::fs::remove_file(old);
+        }
     }
     Ok(())
 }
@@ -205,7 +224,7 @@ pub fn follow(cfg: &Config) -> i32 {
         node_subtensor_runtime::VERSION.spec_version,
         include_str!("../SUBTENSOR_TAG").trim()
     );
-    let fc = Forecasts::default();
+    let fc = Forecasts::new(cfg.scenarios.len());
     let mut warm: Option<Store> = None;
     let mut last: Option<u32> = None;
     let mut spec_warned = 0u32;
@@ -313,7 +332,7 @@ pub fn once(cfg: &Config, block: Option<u64>) -> i32 {
             return 1;
         }
     };
-    let fc = Forecasts::default();
+    let fc = Forecasts::new(cfg.scenarios.len());
     let t = Instant::now();
     let (out, st) = match compute_block(cfg, &rpc, n, hash, None, &fc, true) {
         Ok(x) => x,
@@ -371,7 +390,7 @@ pub fn forecast_timing(cfg: &Config, blocks: u32, from: Option<u64>) -> i32 {
         log::info!("next block #{} again, state cached: hooks {:.1} ms", n + 1, nb.exec_ms);
     }
     let hz = [blocks / 4, blocks / 2, blocks];
-    for sc in [ROOT_SELLS, ROOT_AND_MINERS_SELL] {
+    for sc in cfg.scenarios.iter().cloned() {
         let r = forecast::forecast(store.clone(), n, hash, &hz, sc, |p| {
             log::info!("  {}: {} blocks after {:.1}s ({:.0} blocks/s)", p.scenario, p.points.last().map(|x| x.blocks).unwrap_or(0), p.run_s, p.blocks_per_s);
         });

@@ -65,9 +65,10 @@ pub struct Row {
     pub liq_price: f64,
     pub root_prop: f64,
     pub yield_block: f64,
-    /// Price drop (percent) per configured horizon: root sells / root and miners sell.
-    pub drop_root: Vec<Option<f64>>,
-    pub drop_root_miners: Vec<Option<f64>>,
+    /// Price drop (percent) per scenario (config order), per configured horizon.
+    pub drops: Vec<Vec<Option<f64>>>,
+    /// The forecast's validator-alpha yield (percent) per horizon (first scenario).
+    pub fc_yield: Vec<Option<f64>>,
     pub net_yield_4w: Option<f64>,
     pub est_yield_4w: Option<f64>,
     pub miner_burned: f64,
@@ -96,8 +97,7 @@ fn div(a: f64, b: f64) -> f64 {
 pub fn rows(
     c: &ChainRaw,
     s: &Settings,
-    root_only: Option<&ForecastResult>,
-    root_miners: Option<&ForecastResult>,
+    scenarios: &[(String, Option<&ForecastResult>)],
     dereg: &[(u16, String)],
 ) -> Vec<Row> {
     let r_tao = c.root_tao as f64 / 1e9;
@@ -130,8 +130,14 @@ pub fn rows(
         let drops = |f: Option<&ForecastResult>| -> Vec<Option<f64>> {
             horizons.iter().map(|h| f.and_then(|f| f.drop_pct(sn.netuid, *h))).collect()
         };
-        let drop_root = drops(root_only);
-        let drop_root_miners = drops(root_miners);
+        let all: Vec<Vec<Option<f64>>> = scenarios.iter().map(|(_, f)| drops(*f)).collect();
+        let by_label = |l: &str| scenarios.iter().position(|(x, _)| x == l).map(|i| all[i].clone());
+        let drop_root = by_label("root").unwrap_or_else(|| vec![None; horizons.len()]);
+        let drop_root_miners = by_label("root+miners").unwrap_or_else(|| vec![None; horizons.len()]);
+        let fc_yield: Vec<Option<f64>> = horizons
+            .iter()
+            .map(|h| scenarios.first().and_then(|(_, f)| *f).and_then(|f| f.yield_pct(sn.netuid, *h)))
+            .collect();
         let y4 = yield_block * BLOCKS_PER_DAY * 28.0;
         let combine = |d: Option<f64>| d.map(|d| ((1.0 + y4) * (1.0 - d / 100.0) - 1.0) * 100.0);
         let net = i28.and_then(|i| drop_root[i]).and_then(|d| combine(Some(d)));
@@ -156,8 +162,8 @@ pub fn rows(
             liq_price,
             root_prop,
             yield_block,
-            drop_root,
-            drop_root_miners,
+            drops: all,
+            fc_yield,
             net_yield_4w: net,
             est_yield_4w: est,
             miner_burned: sn.miner_burned,
@@ -221,7 +227,7 @@ pub struct Meta<'a> {
 
 /// dtaostats.json: the live site's layout (`time`, `block`, `sn<netuid>` objects in ascending
 /// price with the 15 original keys first), Python's number formatting, extra keys after.
-pub fn json(rows: &[Row], t: &Totals, next: Option<&NextBlock>, s: &Settings, m: &Meta) -> String {
+pub fn json(rows: &[Row], t: &Totals, next: Option<&NextBlock>, s: &Settings, labels: &[String], m: &Meta) -> String {
     let mut o = String::with_capacity(256 * 1024);
     let _ = write!(o, "{{\"time\": {}, \"block\": {}", repr(m.time), m.block);
     for r in rows {
@@ -265,14 +271,17 @@ pub fn json(rows: &[Row], t: &Totals, next: Option<&NextBlock>, s: &Settings, m:
         );
         let _ = write!(o, ", \"price_drop\": {{");
         for (i, d) in s.horizon_days.iter().enumerate() {
-            let _ = write!(
-                o,
-                "{}\"{}d\": {{\"root\": {}, \"root_miners\": {}}}",
-                if i > 0 { ", " } else { "" },
-                d,
-                opt(r.drop_root.get(i).copied().flatten()),
-                opt(r.drop_root_miners.get(i).copied().flatten())
-            );
+            let _ = write!(o, "{}\"{}d\": {{", if i > 0 { ", " } else { "" }, d);
+            for (j, l) in labels.iter().enumerate() {
+                let v = r.drops.get(j).and_then(|x| x.get(i)).copied().flatten();
+                let _ = write!(o, "{}{}: {}", if j > 0 { ", " } else { "" }, jstr(l), opt(v));
+            }
+            o.push('}');
+        }
+        o.push('}');
+        let _ = write!(o, ", \"forecast_yield\": {{");
+        for (i, d) in s.horizon_days.iter().enumerate() {
+            let _ = write!(o, "{}\"{}d\": {}", if i > 0 { ", " } else { "" }, d, opt(r.fc_yield.get(i).copied().flatten()));
         }
         o.push('}');
         if let Some(f) = next.and_then(|n| n.subnets.get(&r.netuid)) {
@@ -324,18 +333,22 @@ pub fn native_yield_day(r: &Row, f: &crate::forecast::NextFlows) -> f64 {
 pub const CSV_HEADER: &str = "sn,registered_at,price,low_price,low_price/price%,eq_price,tao_in,alpha_in,alpha_out,alpha_held,alpha_protocol,alpha_burned,alpha_in/alpha_held,alpha_burned%,tao_locked,tao_dereg_excess,liq_price,liq_price/price%,root_prop,yield_per_day%,yield_per_week%,yield_per_4week%,yield_per_year%,price_drop_one_day%,price_drop_one_week%,price_drop_four_weeks%,net_yield_per_4week%,miner_burn,est_yield_per_4week%";
 
 /// dtaostats.csv: the site's 29 columns in order, then ours.
-pub fn csv(rows: &[Row], next: Option<&NextBlock>, s: &Settings) -> String {
+pub fn csv(rows: &[Row], next: Option<&NextBlock>, s: &Settings, labels: &[String]) -> String {
     let mut o = String::with_capacity(128 * 1024);
     o.push_str(CSV_HEADER);
     o.push_str(",trading_price,moving_price,dereg");
     for d in &s.horizon_days {
-        let _ = write!(o, ",price_drop_{d}d%,price_drop_{d}d_miners_sell%");
+        for l in labels {
+            let _ = write!(o, ",price_drop_{d}d_{l}%");
+        }
+        let _ = write!(o, ",forecast_yield_{d}d%");
     }
     o.push_str(",next_tao_in_emission,next_alpha_in_emission,next_alpha_out_emission,next_excess_tao,next_to_validators,next_to_miners,next_to_root,next_to_owner,next_epoch,native_yield_per_day%\n");
     let idx = |d: u32| s.horizon_days.iter().position(|x| *x == d);
     for r in rows {
         let y = r.yield_block * BLOCKS_PER_DAY * 100.0;
-        let legacy = |d: u32| idx(d).and_then(|i| r.drop_root[i]);
+        let root_i = labels.iter().position(|l| l == "root");
+        let legacy = |d: u32| idx(d).and_then(|i| root_i.and_then(|j| r.drops[j][i]));
         let _ = write!(
             o,
             "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
@@ -371,7 +384,10 @@ pub fn csv(rows: &[Row], next: Option<&NextBlock>, s: &Settings) -> String {
         );
         let _ = write!(o, ",{},{},{}", repr(r.trading_price), repr(r.moving_price), r.dereg);
         for i in 0..s.horizon_days.len() {
-            let _ = write!(o, ",{},{}", opt4(r.drop_root[i]), opt4(r.drop_root_miners[i]));
+            for j in 0..labels.len() {
+                let _ = write!(o, ",{}", opt4(r.drops.get(j).and_then(|x| x.get(i)).copied().flatten()));
+            }
+            let _ = write!(o, ",{}", opt4(r.fc_yield.get(i).copied().flatten()));
         }
         match next.and_then(|n| n.subnets.get(&r.netuid)) {
             Some(f) => {
@@ -414,4 +430,40 @@ pub fn dereg_marks(c: &ChainRaw, candidate: Option<u16>, immunity: u64) -> Vec<(
         }
     }
     v
+}
+
+/// forecast.json: per scenario, the start block and one point per simulated day with each
+/// subnet's pool price (tao_in/alpha_in) and the validator-alpha yield so far (percent).
+pub fn forecast_paths(scenarios: &[(String, Option<&ForecastResult>)]) -> String {
+    let mut out = serde_json::Map::new();
+    for (label, f) in scenarios {
+        let Some(f) = f else { continue };
+        let mut pts = Vec::new();
+        for p in &f.daily {
+            let mut prices = serde_json::Map::new();
+            let mut yields = serde_json::Map::new();
+            for (n, (t, a, _)) in &p.pools {
+                if *a > 0 {
+                    prices.insert(format!("sn{n}"), serde_json::json!(*t as f64 / *a as f64));
+                }
+                if let (Some(v), Some(st)) = (p.validator_alpha.get(n), f.staked.get(n)) {
+                    if *st > 0 {
+                        yields.insert(format!("sn{n}"), serde_json::json!(*v as f64 / *st as f64 * 100.0));
+                    }
+                }
+            }
+            pts.push(serde_json::json!({"day": p.blocks / 7200, "block": p.block, "price": prices, "yield_pct": yields}));
+        }
+        let start: serde_json::Map<String, serde_json::Value> = f
+            .start
+            .iter()
+            .filter(|(_, (_, a, _))| *a > 0)
+            .map(|(n, (t, a, _))| (format!("sn{n}"), serde_json::json!(*t as f64 / *a as f64)))
+            .collect();
+        out.insert(
+            label.clone(),
+            serde_json::json!({"from_block": f.from_block, "run_s": f.run_s, "start_price": start, "days": pts}),
+        );
+    }
+    serde_json::Value::Object(out).to_string()
 }

@@ -155,39 +155,31 @@ pub fn next_block(chain: &mut Chain, n: u32, hash_n: H256) -> Result<NextBlock, 
     Ok(out)
 }
 
-/// Who sells in a forecast. Amounts are sold through the runtime's own pool swap
-/// (`swap_alpha_for_tao`, with the pool fee) in the block they accrue.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+/// Who sells in a forecast, as fractions (0..1) of what each group accrues, sold through the
+/// runtime's own pool swap (`swap_alpha_for_tao`, with the pool fee) in the block it accrues.
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Scenario {
-    /// Root stakers sell the alpha dividends root earns on each subnet.
-    pub root_sells: bool,
-    /// Miners sell their incentive (the part not burned/recycled by the chain).
-    pub miners_sell: bool,
-    /// Validators (alpha stakers) sell their dividends.
-    pub validators_sell: bool,
-    /// Fraction of each accrual that is sold (0..1).
-    pub sell_fraction: f64,
+    pub label: String,
+    /// Root stakers: the alpha dividends root accrues (`PendingRootAlphaDivs`).
+    pub root: f64,
+    /// Miners: their incentive (`PendingServerEmission`) less what the chain withholds
+    /// (`MinerBurned`).
+    pub miners: f64,
+    /// Alpha validators/stakers: their dividends (`PendingValidatorEmission`).
+    pub validators: f64,
+    /// The subnet owner: the owner cut (`PendingOwnerCut`).
+    pub owner: f64,
     /// Neurons active at the start keep setting (the same) weights.
     pub keep_active: bool,
 }
 
 impl Scenario {
     pub fn label(&self) -> String {
-        let mut v = Vec::new();
-        if self.root_sells {
-            v.push("root");
-        }
-        if self.miners_sell {
-            v.push("miners");
-        }
-        if self.validators_sell {
-            v.push("validators");
-        }
-        if v.is_empty() {
-            "hold".into()
-        } else {
-            v.join("+")
-        }
+        self.label.clone()
+    }
+
+    fn sells(&self) -> bool {
+        self.root > 0.0 || self.miners > 0.0 || self.validators > 0.0 || self.owner > 0.0
     }
 }
 
@@ -195,6 +187,8 @@ impl Scenario {
 pub struct HorizonPoint {
     pub blocks: u32,
     pub block: u32,
+    /// netuid -> validator alpha accrued since the start (rao): the alpha stakers' yield.
+    pub validator_alpha: BTreeMap<u16, u64>,
     /// netuid -> (tao_in rao, alpha_in rao, trading price)
     pub pools: BTreeMap<u16, (u64, u64, f64)>,
 }
@@ -205,6 +199,10 @@ pub struct ForecastResult {
     pub from_block: u32,
     pub start: BTreeMap<u16, (u64, u64, f64)>,
     pub points: Vec<HorizonPoint>,
+    /// One point per simulated day (price paths).
+    pub daily: Vec<HorizonPoint>,
+    /// Staked alpha at the start (rao), the yield base.
+    pub staked: BTreeMap<u16, u64>,
     pub sold_alpha: BTreeMap<u16, u64>,
     pub swap_errors: u64,
     pub run_s: f64,
@@ -212,6 +210,14 @@ pub struct ForecastResult {
 }
 
 impl ForecastResult {
+    /// Validator alpha accrued over `blocks`, over the staked alpha at the start (percent).
+    pub fn yield_pct(&self, netuid: u16, blocks: u32) -> Option<f64> {
+        let p = self.points.iter().find(|p| p.blocks == blocks)?;
+        let a = *p.validator_alpha.get(&netuid)? as f64;
+        let s = *self.staked.get(&netuid)? as f64;
+        (s > 0.0).then(|| a / s * 100.0)
+    }
+
     /// Price drop in percent at `blocks` (positive = the price fell), from tao_in/alpha_in.
     pub fn drop_pct(&self, netuid: u16, blocks: u32) -> Option<f64> {
         let (t0, a0, _) = *self.start.get(&netuid)?;
@@ -255,7 +261,7 @@ pub fn forecast(
     let t0 = std::time::Instant::now();
     let mut chain = Chain::new(store);
     let mut res = ForecastResult { scenario: sc.label(), from_block: n, ..Default::default() };
-    let (start, mut slot, active) = chain.run(|| {
+    let start = chain.run(|| {
         // Neurons that set weights in the last day keep doing so (with the same weights): their
         // `LastUpdate` is refreshed every tempo, so the activity cutoff does not silence the
         // epochs over a long horizon. Nobody else becomes active.
@@ -267,45 +273,50 @@ pub fn forecast(
         } else {
             Vec::new()
         };
-        (pools(), sim::current_slot(), active)
+        let staked: BTreeMap<u16, u64> =
+            netuids().into_iter().map(|x| (u16::from(x), st::TotalAlphaStaked::<Runtime>::get(x).into())).collect();
+        (pools(), sim::current_slot(), active, staked)
     })?;
+    let (start, mut slot, active, staked) = (start.0, start.1, start.2, start.3);
     res.start = start;
+    res.staked = staked;
+    let mut val_alpha: BTreeMap<u16, u64> = BTreeMap::new();
     let max = horizons.iter().copied().max().unwrap_or(0);
     let mut parent = hash_n;
-    let mut last_acc: BTreeMap<u16, (u64, u64, u64)> = BTreeMap::new();
+    let mut last_acc: BTreeMap<u16, (u64, u64, u64, u64)> = BTreeMap::new();
     for i in 1..=max {
         slot += 1;
         let number = n + i;
-        let (header, sold, errs) = chain.run(|| -> Result<_, String> {
+        let (header, sold, errs, vacc) = chain.run(|| -> Result<_, String> {
             let subnets = netuids();
             let before: Vec<(NetUid, Snap)> = subnets.iter().map(|x| (*x, snap(*x))).collect();
             let header = sim::empty_block(number, parent, slot)?;
             let mut sold: Vec<(u16, u64)> = Vec::new();
+            let mut vacc: Vec<(u16, u64)> = Vec::new();
             let mut errs = 0u64;
-            if sc.root_sells || sc.miners_sell || sc.validators_sell {
+            {
                 for (net, b) in before {
                     let a = snap(net);
                     let epoch = st::LastEpochBlock::<Runtime>::get(net) == number as u64;
                     let key = u16::from(net);
-                    let last = last_acc.get(&key).copied().unwrap_or((0, 0, 0));
+                    let last = last_acc.get(&key).copied().unwrap_or((0, 0, 0, 0));
                     let acc_r = accrual(b.pr, a.pr, epoch, last.0);
                     let acc_s = accrual(b.ps, a.ps, epoch, last.1);
                     let acc_v = accrual(b.pv, a.pv, epoch, last.2);
+                    let acc_o = accrual(b.po, a.po, epoch, last.3);
                     if !epoch {
-                        last_acc.insert(key, (acc_r, acc_s, acc_v));
+                        last_acc.insert(key, (acc_r, acc_s, acc_v, acc_o));
                     }
-                    let mut amount = 0f64;
-                    if sc.root_sells {
-                        amount += acc_r as f64;
+                    vacc.push((key, acc_v));
+                    if !sc.sells() {
+                        continue;
                     }
-                    if sc.miners_sell {
-                        let burned = st::MinerBurned::<Runtime>::get(net).to_num::<f64>().clamp(0.0, 1.0);
-                        amount += acc_s as f64 * (1.0 - burned);
-                    }
-                    if sc.validators_sell {
-                        amount += acc_v as f64;
-                    }
-                    let amount = (amount * sc.sell_fraction) as u64;
+                    let burned = st::MinerBurned::<Runtime>::get(net).to_num::<f64>().clamp(0.0, 1.0);
+                    let amount = acc_r as f64 * sc.root
+                        + acc_s as f64 * (1.0 - burned) * sc.miners
+                        + acc_v as f64 * sc.validators
+                        + acc_o as f64 * sc.owner;
+                    let amount = amount as u64;
                     if amount == 0 {
                         continue;
                     }
@@ -321,8 +332,11 @@ pub fn forecast(
                     }
                 }
             }
-            Ok((header, sold, errs))
+            Ok((header, sold, errs, vacc))
         })??;
+        for (k, a) in vacc {
+            *val_alpha.entry(k).or_default() += a;
+        }
         if !active.is_empty() && i % 360 == 0 {
             chain.run(|| {
                 for (idx, mask) in &active {
@@ -344,9 +358,17 @@ pub fn forecast(
         for (k, a) in sold {
             *res.sold_alpha.entry(k).or_default() += a;
         }
+        if i % 7200 == 0 && !horizons.contains(&i) {
+            let p = chain.run(pools)?;
+            res.daily.push(HorizonPoint { blocks: i, block: number, pools: p, validator_alpha: val_alpha.clone() });
+        }
         if horizons.contains(&i) {
             let p = chain.run(pools)?;
-            res.points.push(HorizonPoint { blocks: i, block: number, pools: p });
+            let point = HorizonPoint { blocks: i, block: number, pools: p, validator_alpha: val_alpha.clone() };
+            if i % 7200 == 0 {
+                res.daily.push(point.clone());
+            }
+            res.points.push(point);
             res.run_s = t0.elapsed().as_secs_f64();
             res.blocks_per_s = i as f64 / res.run_s.max(1e-9);
             progress(&res);
