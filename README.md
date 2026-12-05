@@ -141,6 +141,8 @@ In Docker: `docker compose run --rm dtaostats-native verify head`.
 | `OWNER_SELL` | `1` | fraction of the owner cut sold with `owner` |
 | `KEEP_ACTIVE` | `on` | neurons active at the start keep setting their weights during forecasts |
 | `ARCHIVE_CSV` | `on` | also write `blocks/dtaostats-<block>.csv` |
+| `SELL_EVERY` | `10` | scenario sales are accumulated and sold every this many blocks (1 = every block) |
+| `BASKETS` | `skip` | `run`: keep the chain's root-dividend basket accounting in forecasts (no pool effect, about twice the run time) |
 | `FORECAST` | `on` | `off`: no forecasts (price-drop columns empty) |
 | `NEXT_BLOCK` | `on` | `off`: skip the next-block run (no `next` fields, no `locked_increase`) |
 | `ALPHA_OUT` | `site` | `site`: SubnetAlphaOut + dtaostats.io's fixed patch (see below); `chain`: as stored |
@@ -221,8 +223,8 @@ the starting staked alpha) per subnet. Rewritten with every block from the shown
 From block N, empty blocks are made up (Aura slot + 1, timestamp inherent) and run through
 `Executive` with every hook — coinbase, epochs with the stored weights, moving prices, root
 proportion, `on_idle` work — so emission shares, injections, chain buys, the root-sell switch and
-the price EMA evolve as the chain's code makes them evolve. Sellers (selling through the runtime's own pool swap, with its fee, in the block the alpha
-accrues; each scenario combines any of them, `hold` none):
+the price EMA evolve as the chain's code makes them evolve. Sellers (selling through the
+runtime's own pool swap, with its fee; each scenario combines any of them, `hold` none):
 
 - `root`: the alpha dividends root accrues (`PendingRootAlphaDivs`) — the site's "price drop due
   to root selling";
@@ -236,9 +238,10 @@ progress, each horizon is published as soon as it is reached; afterwards the las
 is shown and a new one starts from the newest block.
 
 Two simplifications keep forecasts fast without moving any pool: accrued sales are sold together
-every 10 blocks (the site's model steps 20), and the queue of root-dividend basket deposits is
-dropped each block — its flush only credits dividends to validators' basket holdings ("no sell
-and no redeploy" in the pallet) but costs half of a block's run time.
+every `SELL_EVERY` blocks (default 10; the site's model steps 20), and the queue of root-dividend
+basket deposits is dropped each block (`BASKETS=skip`) — its flush only credits dividends to
+validators' basket holdings ("no sell and no redeploy" in the pallet) but costs half of a block's
+run time. `SELL_EVERY=1 BASKETS=run` runs the chain exactly as it is, at about half the speed.
 
 ## Verification
 
