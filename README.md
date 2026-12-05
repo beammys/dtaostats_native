@@ -235,6 +235,11 @@ All scenarios run in parallel threads, each on its own node connection. While th
 progress, each horizon is published as soon as it is reached; afterwards the last complete run
 is shown and a new one starts from the newest block.
 
+Two simplifications keep forecasts fast without moving any pool: accrued sales are sold together
+every 10 blocks (the site's model steps 20), and the queue of root-dividend basket deposits is
+dropped each block — its flush only credits dividends to validators' basket holdings ("no sell
+and no redeploy" in the pallet) but costs half of a block's run time.
+
 ## Verification
 
 `verify` executes block N natively on the state of N−1 exactly as an importing node does
@@ -262,6 +267,7 @@ Results on main-network blocks (spec 498), all **PASS** (`verify` against the pu
 | 9,652,574 | 6 | 2,997 (2,954) | all | 176 (154) | all | **equal** |
 | 9,653,206 | 6 | 4,113 (4,077) | all | 173 (159) | all | **equal** |
 | 9,653,245 | 9 | 3,015 (2,957) | all | 197 (155) | all | **equal** |
+| 9,653,416 | 13 | 4,209 (4,084) | all | 245 (180) | all | **equal** |
 
 In every block the hooks wrote the coinbase/epoch storage of all 134 subnets
 (`subnets_touched_by_hooks`), and every hook event record (`Phase::Initialization`: emissions,
@@ -273,8 +279,8 @@ produced exactly the chain's post-state, with no write missed or added.
 keys — `Ethereum::CurrentBlock`, `Ethereum::BlockHash`, `System::Digest` — because Frontier
 stores the intermediate state root in its Ethereum block header. With real roots they match.)
 
-Block 9,653,245 is recorded in `tests/fixtures/verify-9653245.json.gz` and re-verified offline by
-`cargo test` (0.2 s). Reproduce against any node that has the parent state:
+Block 9,653,416 is recorded in `tests/fixtures/verify-9653416.json.gz` and re-verified offline by
+`cargo test` (about 1 s). Reproduce against any node that has the parent state:
 
 ```
 dtaostats-native verify head                 # the finalized head
@@ -324,7 +330,32 @@ Differences from dtaostats.io, by design:
 
 ## Speed and resources
 
-SPEED_PLACEHOLDER
+Measured on a 16-core / 62 GB machine. There was no local subtensor node available for this
+work, so node-bound numbers are against the **public** endpoints, which rate-limit hard
+(especially key scans); against your own node on the same machine the node part is a small
+fraction of these.
+
+| What | Result |
+|---|---|
+| Re-executing a real block natively (hooks + all extrinsics + `finalize_block` + post-state root), state already fetched | **0.2–1.1 s** CPU incl. the speculative re-runs and the root computation, 60–76 MB RSS (blocks 9,652,574 and 9,653,416 replayed offline) |
+| Block N+1's hooks on cached state (next-block flows) | 26–87 ms |
+| One forecast block (empty block through `Executive` + scenario sales), steady state | ≈ 23 ms of subtensor hooks + overhead: **45–70 ms**, i.e. 15–20 blocks/s per scenario thread |
+| Forecast horizons at that speed (one core per scenario, both scenarios in parallel) | 1 day ≈ 7 min, 7 days ≈ 50 min, 28 days ≈ 3–3.5 h |
+| Statistics of one block, cold, public archive node | 1.3–3.7 s (5 batched rounds instead of ~3,700 sequential reads) |
+| Next-block flows, cold, public archive node | 16 min: 13 batched rounds, but 871 key scans that the public node throttles; a local node answers those in about a second |
+| `verify`, public entrypoint | 100–850 node posts per block |
+| Docker image / cold build | 172 MB / 6 min 18 s (16 cores) |
+
+Where the forecast time goes (the `bench` command, warm state, per block): the whole block
+48 ms, of which `flush_pending_basket_deposits` 25 ms (root-dividend basket accounting:
+simulated valuations, no pool effect — forecasts skip it, see Forecasts), `run_coinbase`
+11.5 ms (balancer-pool math in big integers), the CRV3 reveal, moving prices, registration
+prices and root proportion 1–2 ms each; one sale on every subnet costs 18 ms, so sales are
+batched every 10 blocks.
+
+Resources while following the chain: one core for the block loop (mostly idle between blocks),
+one core per forecast scenario, a few hundred MB of memory per forecast thread (the state it
+touched), and 230 KB of files per block (`KEEP_BLOCKS` of them).
 
 ## Tests
 
@@ -359,8 +390,11 @@ good files in place.
   complete run is shown and `forecast_block` says where it started.
 - **Node.** Designed for a local full or archive node (`state_getKeysPaged`,
   `state_queryStorageAt`, `state_getReadProof` must be enabled — they are in `--rpc-methods safe`).
-  `verify` needs the parent block's state: a pruned node keeps only recent blocks. Public
-  endpoints work but rate-limit heavily; the client backs off and retries.
+  `verify` needs the parent block's state, and a forecast reads the state of the block it
+  started from while it runs: use an archive node, or a full node with `--state-pruning` of a few
+  thousand blocks (the default 256 can discard it in the middle of a long forecast, which then
+  fails and restarts from a newer block). Public endpoints work but rate-limit heavily; the
+  client backs off and retries.
 - **Runtime upgrades.** One binary links one runtime spec. On a spec mismatch the loop leaves
   the last good files in place and logs what to rebuild.
 - **Child tries.** If a verified block changes child storage (contracts), the root comparison is
