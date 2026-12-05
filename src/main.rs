@@ -114,7 +114,7 @@ fn dump(cfg: &config::Config, block: Option<u64>) -> i32 {
         },
     };
     let mut chain = Chain::new(Store::new(Some(rpc.clone()), hash));
-    match chain.run_batched(8, state::chain) {
+    match chain.run_batched(crate::sim::SPEC_ROUNDS, state::chain) {
         Ok(raw) => {
             println!("{}", serde_json::to_string_pretty(&raw).unwrap_or_default());
             0
