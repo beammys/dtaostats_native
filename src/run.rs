@@ -114,7 +114,7 @@ pub fn compute_block(
     let prefetch_s = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
     let mut chain = Chain::new(store);
-    let (raw, spec) = chain.run_batched(8, || (state::chain(), node_subtensor_runtime::VERSION.spec_version))?;
+    let (raw, spec) = chain.run_batched(crate::sim::SPEC_ROUNDS, || (state::chain(), node_subtensor_runtime::VERSION.spec_version))?;
     if raw.block != n {
         return Err(format!("state says block {} for #{n}", raw.block));
     }
