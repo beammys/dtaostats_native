@@ -155,8 +155,28 @@ pub fn next_block(chain: &mut Chain, n: u32, hash_n: H256) -> Result<NextBlock, 
     Ok(out)
 }
 
+/// Scenario sales accrue every block and are sold together every this many blocks (the site's
+/// model steps 20 blocks): one pool swap per subnet per 10 blocks instead of per block
+/// (`SELL_EVERY` setting).
+pub fn sell_every() -> u32 {
+    std::env::var("SELL_EVERY").ok().and_then(|v| v.parse().ok()).filter(|v: &u32| *v > 0).unwrap_or(10)
+}
+
+/// Forecasts drop the queue of root-dividend basket deposits (`PendingBasketDeposits`). The
+/// per-block flush of that queue is pure accounting — it credits root dividends to validators'
+/// basket holdings "with no sell and no redeploy" — so it moves no pool, but it is half of a
+/// block's run time (simulated valuations). `BASKETS=run` keeps it.
+pub fn skip_basket_accounting() -> bool {
+    std::env::var("BASKETS").map(|v| v != "run").unwrap_or(true)
+}
+
+fn drop_basket_queue() {
+    let _ = st::PendingBasketDeposits::<Runtime>::clear(u32::MAX, None);
+    st::PendingBasketFlushCursor::<Runtime>::kill();
+}
+
 /// Who sells in a forecast, as fractions (0..1) of what each group accrues, sold through the
-/// runtime's own pool swap (`swap_alpha_for_tao`, with the pool fee) in the block it accrues.
+/// runtime's own pool swap (`swap_alpha_for_tao`, with the pool fee).
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Scenario {
     pub label: String,
@@ -284,15 +304,28 @@ pub fn forecast(
     let max = horizons.iter().copied().max().unwrap_or(0);
     let mut parent = hash_n;
     let mut last_acc: BTreeMap<u16, (u64, u64, u64, u64)> = BTreeMap::new();
+    let mut pending_sell: BTreeMap<u16, f64> = BTreeMap::new();
+    let skip_baskets = skip_basket_accounting();
+    let every = sell_every();
+    if skip_baskets {
+        chain.run(drop_basket_queue)?;
+    }
     for i in 1..=max {
         slot += 1;
         let number = n + i;
         let la = &last_acc;
-        let (header, sold, errs, vacc, upd) = chain.run_batched(8, || -> Result<_, String> {
+        let pend = &pending_sell;
+        // Accrued sales are sold together every SELL_EVERY blocks (and at each horizon).
+        let do_sell = i % every == 0 || horizons.contains(&i);
+        let (header, sold, errs, vacc, upd, accrued) = chain.run_batched(8, || -> Result<_, String> {
             let mut upd: Vec<(u16, (u64, u64, u64, u64))> = Vec::new();
+            let mut accrued: Vec<(u16, f64)> = Vec::new();
             let subnets = netuids();
             let before: Vec<(NetUid, Snap)> = subnets.iter().map(|x| (*x, snap(*x))).collect();
             let header = sim::empty_block(number, parent, slot)?;
+            if skip_baskets {
+                drop_basket_queue();
+            }
             let mut sold: Vec<(u16, u64)> = Vec::new();
             let mut vacc: Vec<(u16, u64)> = Vec::new();
             let mut errs = 0u64;
@@ -318,8 +351,10 @@ pub fn forecast(
                         + acc_s as f64 * (1.0 - burned) * sc.miners
                         + acc_v as f64 * sc.validators
                         + acc_o as f64 * sc.owner;
-                    let amount = amount as u64;
-                    if amount == 0 {
+                    let amount_f = amount + pend.get(&key).copied().unwrap_or(0.0);
+                    accrued.push((key, amount_f));
+                    let amount = amount_f as u64;
+                    if !do_sell || amount == 0 {
                         continue;
                     }
                     match Sub::swap_alpha_for_tao(net, AlphaBalance::from(amount), TaoBalance::from(0u64), false) {
@@ -334,9 +369,12 @@ pub fn forecast(
                     }
                 }
             }
-            Ok((header, sold, errs, vacc, upd))
+            Ok((header, sold, errs, vacc, upd, accrued))
         })??;
         last_acc.extend(upd);
+        for (k, a) in accrued {
+            pending_sell.insert(k, if do_sell { a - a.floor() } else { a });
+        }
         for (k, a) in vacc {
             *val_alpha.entry(k).or_default() += a;
         }
@@ -357,6 +395,16 @@ pub fn forecast(
         }
         chain.commit();
         parent = sim::header_hash(&header);
+        if i % 100 == 0 {
+            log::debug!(
+                "forecast {}: {} blocks in {:.1}s ({:.1} blocks/s), {} node posts",
+                res.scenario,
+                i,
+                t0.elapsed().as_secs_f64(),
+                i as f64 / t0.elapsed().as_secs_f64().max(1e-9),
+                chain.backend.store.borrow().rpc.as_ref().map(|r| r.stats.snapshot().0).unwrap_or(0)
+            );
+        }
         res.swap_errors += errs;
         for (k, a) in sold {
             *res.sold_alpha.entry(k).or_default() += a;
@@ -380,4 +428,63 @@ pub fn forecast(
     res.run_s = t0.elapsed().as_secs_f64();
     res.blocks_per_s = max as f64 / res.run_s.max(1e-9);
     Ok(res)
+}
+
+/// Development aid (`bench` command): after warming the state with `warm` forecast blocks, time
+/// the parts of the block hooks for `blocks` blocks (each part re-run on the block's state and
+/// rolled back). Prints milliseconds per block per part.
+pub fn bench(store: Store, n: u32, hash_n: H256, warm: u32, blocks: u32) -> Result<(), String> {
+    let mut chain = Chain::new(store);
+    let mut slot = chain.run_batched(8, sim::current_slot)?;
+    let mut parent = hash_n;
+    let mut totals: BTreeMap<&'static str, f64> = BTreeMap::new();
+    for i in 1..=(warm + blocks) {
+        slot += 1;
+        let number = n + i;
+        let t = std::time::Instant::now();
+        let header = chain.run_batched(8, || sim::empty_block(number, parent, slot))??;
+        let block_ms = t.elapsed().as_secs_f64() * 1e3;
+        chain.commit();
+        parent = sim::header_hash(&header);
+        if i > warm {
+            *totals.entry("whole block (Executive)").or_default() += block_ms;
+            chain.overlay.start_transaction();
+            let parts = chain.run(|| {
+                let mut v: Vec<(&'static str, f64)> = Vec::new();
+                let mut time = |name: &'static str, f: &mut dyn FnMut()| {
+                    let t = std::time::Instant::now();
+                    f();
+                    v.push((name, t.elapsed().as_secs_f64() * 1e3));
+                };
+                time("update_registration_prices", &mut || Sub::update_registration_prices_for_networks());
+                time("reveal_crv3_commits", &mut || Sub::reveal_crv3_commits());
+                time("run_coinbase", &mut || Sub::run_coinbase(Sub::get_block_emission()));
+                time("flush_pending_basket_deposits", &mut || {
+                    let _ = Sub::flush_pending_basket_deposits_block();
+                });
+                time("update_moving_prices", &mut || Sub::update_moving_prices());
+                time("update_root_prop", &mut || Sub::update_root_prop());
+                time("populate_root_coldkey_maps", &mut || Sub::populate_root_coldkey_staking_maps_v2());
+                time("snapshot x2 (ours)", &mut || {
+                    let s = netuids();
+                    let _a: Vec<Snap> = s.iter().map(|x| snap(*x)).collect();
+                    let _b: Vec<Snap> = s.iter().map(|x| snap(*x)).collect();
+                });
+                time("134 sells (ours)", &mut || {
+                    for net in netuids() {
+                        let _ = Sub::swap_alpha_for_tao(net, AlphaBalance::from(1_000_000u64), TaoBalance::from(0u64), false);
+                    }
+                });
+                v
+            })?;
+            let _ = chain.overlay.rollback_transaction();
+            for (k, ms) in parts {
+                *totals.entry(k).or_default() += ms;
+            }
+        }
+    }
+    for (k, v) in &totals {
+        log::info!("{k:>32}: {:8.2} ms/block", v / blocks as f64);
+    }
+    Ok(())
 }

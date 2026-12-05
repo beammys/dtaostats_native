@@ -426,3 +426,24 @@ pub fn health(cfg: &Config, max_age: u64) -> i32 {
         _ => 1,
     }
 }
+
+/// `bench BLOCK`: time the parts of the block hooks (development aid).
+pub fn bench(cfg: &Config, block: u64) -> i32 {
+    let rpc = cfg.rpc();
+    let hash = match rpc.block_hash(block) {
+        Ok(Some(h)) => h,
+        other => {
+            log::error!("block {block}: {other:?}");
+            return 1;
+        }
+    };
+    let warm = std::env::var("BENCH_WARM").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+    let blocks = std::env::var("BENCH_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    match forecast::bench(Store::new(Some(rpc), hash), block as u32, hash, warm, blocks) {
+        Ok(()) => 0,
+        Err(e) => {
+            log::error!("{e}");
+            1
+        }
+    }
+}
